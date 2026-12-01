@@ -251,108 +251,68 @@ workflows:
         type: sequential
 ```
 
-## Pattern 4: Conditional Fan-Out
+## Pattern 4: Conditional Routing
 
-Route documents to different processing paths based on content:
+Route each content item to the branch it belongs to, with conditions on the connections (edges). The
+condition is written once, on the edge; every step after it in the branch only sees the routed items.
+The example is illustrative; [sample 44](44-conditional-routing/README.md) runs offline.
 
 ```yaml
-connectors:
-  - name: storage
-    type: blob_storage
-    settings:
-      account_name: ${STORAGE_ACCOUNT}
-  
-  - name: doc_intelligence
-    type: document_intelligence
-    settings:
-      endpoint: ${DOCUMENT_INTELLIGENCE_ENDPOINT}
-  
-  - name: ai_model
-    type: ai_inference
-    settings:
-      endpoint: ${AI_ENDPOINT}
-
-# Subworkflows for different document types
-subworkflows:
-  - name: process_pdf
-    description: PDF-specific processing
-    executors:
-      - id: extract_pdf
-        type: document_intelligence_extractor
-        settings:
-          model_id: prebuilt-layout
-        connectors: [doc_intelligence]
-      
-      - id: analyze_pdf
-        type: custom_ai_prompt
-        settings:
-          system_prompt: "Analyze PDF documents."
-          user_prompt: "Extract structured information from: {content}"
-        connectors: [ai_model]
-    execution_sequence: [extract_pdf, analyze_pdf]
-  
-  - name: process_image
-    description: Image-specific processing
-    executors:
-      - id: extract_image
-        type: document_intelligence_extractor
-        settings:
-          model_id: prebuilt-read
-        connectors: [doc_intelligence]
-      
-      - id: describe_image
-        type: custom_ai_prompt
-        settings:
-          system_prompt: "Describe images in detail."
-          user_prompt: "Describe this image: {content}"
-        connectors: [ai_model]
-    execution_sequence: [extract_image, describe_image]
-  
-  - name: process_text
-    description: Text-specific processing
-    executors:
-      - id: analyze_text
-        type: custom_ai_prompt
-        settings:
-          system_prompt: "Analyze text documents."
-          user_prompt: "Summarize and extract key points: {content}"
-        connectors: [ai_model]
-    execution_sequence: [analyze_text]
-
-# Main workflow with conditional routing
-workflows:
+pipelines:
   - name: conditional_document_processing
     executors:
-      - id: retrieve_doc
-        type: content_retriever
-        connectors: [storage]
-      
-      # Classifier determines document type
+      - id: get_content
+        type: azure_blob_content_retriever
+
+      # Stands in for any step that sets the field the conditions test (a classifier, an
+      # extractor, a field mapper): here, data.file_type
       - id: classify_type
-        type: document_classifier
-        settings:
-          classification_field: file_type
-          supported_types: [pdf, image, text]
-        connectors: []
-      
-      # Conditional routing to subworkflows
-      - id: route_by_type
-        type: conditional_router
-        settings:
-          # Route based on classification result
-          routes:
-            - condition: "file_type == 'pdf'"
-              subworkflow: process_pdf
-            - condition: "file_type == 'image'"
-              subworkflow: process_image
-            - condition: "file_type == 'text'"
-              subworkflow: process_text
-            - condition: "default"
-              subworkflow: process_text
-        connectors: []
-    
-    execution_sequence: [retrieve_doc, classify_type, route_by_type]
+        type: pass_through
+
+      # Type-specific branches
+      - id: process_pdf
+        type: pdf_extractor
+
+      - id: process_word
+        type: word_extractor
+
+      - id: process_excel
+        type: excel_extractor
+
+      # Items of any other type
+      - id: process_other
+        type: pass_through
+
+      # Join: fires once, merges what the branches received
+      - id: merge_results
+        type: fan_in_aggregator
+
+    edges:
+      # Keep the input step and the classifier as ordinary edges
+      - from: get_content
+        to: classify_type
+
+      # First match: each item goes to the first target whose condition it meets
+      - from: classify_type
+        to:
+          - target: process_pdf
+            condition: "data.file_type == 'pdf'"
+          - target: process_word
+            condition: "data.file_type in ['doc', 'docx']"
+          - target: process_excel
+            condition: "data.file_type in ['xls', 'xlsx']"
+          - target: process_other
+            condition: default
+        type: conditional
+
+      - from: [process_pdf, process_word, process_excel, process_other]
+        to: merge_results
+        type: join
 ```
+
+A batch of documents is split across the branches: PDFs go to `process_pdf`, Word files to
+`process_word`, and so on, each step receiving only its own documents. See
+[Conditional Routing](#conditional-routing) in the edge reference for the rules.
 
 ## Pattern 5: Nested Subworkflows
 
@@ -540,18 +500,69 @@ edges:
 ```
 
 ### Conditional Routing
+
+Conditions on a connection route each content item to the targets it belongs to:
+
 ```yaml
 edges:
-  - from: classifier
+  - from: classify
     to:
       - target: path_a
-        condition: "category == 'A'"
+        condition: "data.category == 'A'"
       - target: path_b
-        condition: "category == 'B'"
-      - target: default_path
+        condition: "data.category == 'B'"
+      - target: other
         condition: default
-    type: conditional
+    type: conditional            # first match
 ```
+
+Two modes:
+
+| Edge `type` | Each item goes to | A target without `condition` |
+|---|---|---|
+| `conditional` (also `sequential`, or no `type`, when `to` lists target objects) | the **first** target, in the order written, whose condition it meets; otherwise the `default` target | not allowed |
+| `conditional_parallel` (also `parallel` when `to` lists target objects) | **every** target whose condition it meets; the `default` target when it meets no conditional target | receives every item |
+
+Rules:
+
+- **Targets.** Each entry of `to` is an object with `target` (an executor id) and optionally
+  `condition`; a plain executor id is a target without a condition. `condition: default` marks the
+  default target; an edge has at most one. A source has one conditional edge: list all its targets in
+  it (it can also have ordinary edges to other executors).
+- **Condition language.** The same as the per-step `condition` setting, evaluated against the content
+  item (`data.*`, `id.*`, `summary_data.*`): operators `==`, `!=`, `>`, `>=`, `<`, `<=`, `contains`,
+  `not_contains`, `in`, `not_in`, `starts_with`, `ends_with`, `regex_match`, `is_empty`,
+  `is_not_empty`, combined with `and` / `or`. The conditions are parsed when the pipeline is built.
+- **Per item.** A batch is split across the targets. A single `Content` is routed as a list of one
+  item, so routed steps always receive a list. Steps after the first one in a branch only see the
+  routed items, so they need no condition of their own; a per-step `condition` still works and can be
+  combined with the edge.
+- **No match.** An item that meets no condition, with no `default`, does not continue past that edge.
+- **Joins.** A target that gets no items still receives an empty "not routed" batch. Every executor
+  passes it on without processing it (also a step with a `condition`), so the later
+  steps of the branch pass it on too and a downstream `join` receives a message from every branch and
+  fires once. `fan_in_aggregator` merges the items that were routed and ignores not-routed batches;
+  when every branch is not routed it forwards a not-routed batch. A join also accepts branches that
+  send a single `Content` next to branches that send a list.
+- **Results.** The routing is done by an internal step the factory adds for each conditional edge.
+  It is not part of the pipeline definition and does not appear in the events or results of
+  `PipelineExecutor`; `execute` returns the data of the last output that carries items.
+- **Where to start the edge.** The usual pattern is `input -> classify -> conditional edge`. A
+  conditional edge can also start at the input executor: when the worker resumes a pipeline whose
+  input executor already ran, it normally removes that executor and its edges, but for an executor
+  that starts a conditional edge it keeps the edges and runs the executor as a `pass_through` step, so
+  the conditions still apply.
+- **Errors.** At build time, a target object without `target`, a condition that cannot be parsed
+  (including an invalid `regex_match` pattern), more
+  than one default, a target without `condition` on a `conditional` edge, an unknown key in a target
+  object, or a condition on a `join` edge raises a `ValueError` that names the edge and the target.
+  At run time, a condition that cannot be evaluated for an item (for example `data.score > 5` when
+  `data.score` is missing) fails the run: make sure the step before the edge sets the fields the
+  conditions use.
+- **Subpipelines.** A `subpipeline` step passes a not-routed batch on too, without running its inner
+  pipeline, so it can be a target or a later step of a branch like any other step. With
+  `allow_direct_output: true` the step yields its outputs instead of sending them to the next steps,
+  so it has nothing to pass on and a `join` cannot wait for it.
 
 ## Complete Example: Multi-Pattern Workflow
 
@@ -613,7 +624,6 @@ workflows:
         settings:
           subworkflow: extract_and_analyze
           max_parallel: 10
-          filter: "priority == 'high'"
         connectors: []
       
       # Stage 3b: Process normal priority (parallel)
@@ -622,7 +632,6 @@ workflows:
         settings:
           subworkflow: extract_and_analyze
           max_parallel: 5
-          filter: "priority == 'normal'"
         connectors: []
       
       # Stage 4: Combine (fan-in)
@@ -645,16 +654,17 @@ workflows:
         to: classify
         type: sequential
       
-      # Conditional fan-out based on priority
+      # Conditional fan-out based on priority: each document goes to every target
+      # whose condition it meets (conditions are evaluated per document)
       - from: classify
         to:
           - target: process_high_priority
-            condition: "has_high_priority_docs"
+            condition: "data.priority == 'high'"
           - target: process_normal
-            condition: "has_normal_priority_docs"
+            condition: "data.priority == 'normal'"
         type: conditional_parallel
       
-      # Fan-in: Wait for all priority paths
+      # Fan-in: Wait for all priority paths (a path that got no documents passes an empty batch)
       - from: [process_high_priority, process_normal]
         to: combine_processed
         type: join
