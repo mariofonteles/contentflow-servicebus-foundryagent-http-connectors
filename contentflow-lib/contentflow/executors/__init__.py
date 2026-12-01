@@ -26,6 +26,7 @@ from .excel_extractor import ExcelExtractorExecutor
 from .csv_extractor import CSVExtractorExecutor
 from .table_row_splitter_executor import TableRowSplitterExecutor
 from .azure_openai_agent_executor import AzureOpenAIAgentExecutor
+from .foundry_agent_executor import FoundryAgentExecutor
 from .azure_openai_embeddings_executor import AzureOpenAIEmbeddingsExecutor
 from .summarization_executor import SummarizationExecutor
 from .entity_extraction_executor import EntityExtractionExecutor
@@ -86,6 +87,7 @@ __all__ = [
     "CSVExtractorExecutor",
     "TableRowSplitterExecutor",
     "AzureOpenAIAgentExecutor",
+    "FoundryAgentExecutor",
     "AzureOpenAIEmbeddingsExecutor",
     "SummarizationExecutor",
     "EntityExtractionExecutor",
