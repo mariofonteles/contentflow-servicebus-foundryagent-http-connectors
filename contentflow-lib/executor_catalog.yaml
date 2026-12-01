@@ -229,7 +229,7 @@ executor_catalog:
   # Azure Service Bus Input Executor
   - id: azure_service_bus_input
     name: "Azure Service Bus Input"
-    description: "Receives messages from an Azure Service Bus queue or topic subscription and starts a pipeline execution for each batch. Messages are completed only after the processing task is queued, abandoned when the hand-off fails, and dead-lettered when they cannot be mapped. Optionally maps a blob reference in the message body so an Azure Blob Content Retriever executor can fetch the payload."
+    description: "Receives messages from an Azure Service Bus queue or topic subscription and starts a pipeline execution for each batch. Messages are completed only after the processing task is queued, abandoned when the hand-off fails, and dead-lettered when they cannot be mapped. Optionally maps a blob reference in the message body so an Azure Blob Content Retriever executor can fetch the payload. Optional content checks (required fields and a JSON schema) dead-letter well-formed messages that do not meet the contract with reason ContentValidationFailed, without exposing message content."
     module_path: contentflow.executors.azure_service_bus_input
     class_name: AzureServiceBusInputExecutor
     tags: [input, messaging, azure, service-bus, queue, topic, source]
@@ -416,10 +416,27 @@ executor_catalog:
       dead_letter_invalid_messages:
         type: boolean
         title: "Dead-Letter Invalid Messages"
-        description: "Dead-letter messages that cannot be mapped (otherwise they are abandoned and redelivered)"
+        description: "Dead-letter messages that cannot be mapped or fail the content checks (otherwise they are abandoned and redelivered)"
         required: false
         default: true
         ui_component: "checkbox"
+
+      required_fields:
+        type: array
+        title: "Required Fields"
+        description: "Dot paths into the JSON message body that must exist and be non-empty, as a list or comma-separated text (for example incident.id, severity). Null, blank text, an empty list and an empty object count as empty. A message that lacks one is dead-lettered with reason ContentValidationFailed (abandoned when invalid messages are not dead-lettered); the description names the paths only, never values."
+        placeholder: "incident.id, severity"
+        required: false
+        default: null
+        ui_component: "input"
+
+      json_schema:
+        type: object
+        title: "JSON Schema"
+        description: "JSON schema that the parsed JSON body must satisfy. Accepts an object, JSON text, or a ${ENV_VAR} reference holding JSON text. It is checked when the executor is created, and references must resolve inside the schema itself. A message that does not conform is dead-lettered with reason ContentValidationFailed; the description lists failing locations only, never values."
+        required: false
+        default: null
+        ui_component: "json"
 
     # UI metadata
     ui_metadata:

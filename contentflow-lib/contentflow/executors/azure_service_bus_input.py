@@ -4,10 +4,14 @@ import json
 import logging
 import re
 from datetime import datetime
-from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple, Union
+from typing import Any, AsyncGenerator, Dict, List, NamedTuple, Optional, Set, Tuple, Union
 from urllib.parse import unquote, urlparse
 
+import referencing.jsonschema
 from agent_framework import WorkflowContext
+from jsonschema.exceptions import SchemaError
+from jsonschema.validators import validator_for
+from referencing import Registry, Specification
 
 from .input_executor import InputExecutor
 from ..connectors import AzureServiceBusConnector
@@ -19,7 +23,112 @@ logger = logging.getLogger("contentflow.executors.azure_service_bus_input")
 _SOURCE_TYPE = "azure_service_bus"
 _BLOB_SOURCE_TYPE = "azure_blob"
 _INVALID_MESSAGE_REASON = "InvalidMessage"
+_CONTENT_VALIDATION_REASON = "ContentValidationFailed"
+_MAX_LISTED_FAILURES = 10
+_MAX_DESCRIPTION_LENGTH = 4096
 _BLOB_HOST_PATTERN = re.compile(r"^([a-z0-9]{3,24})\.blob\.([a-z0-9][a-z0-9.-]*)$", re.IGNORECASE)
+
+
+class _Rejection(NamedTuple):
+    """A message that failed the content checks: dead-letter reason and a description without content."""
+
+    reason: str
+    description: str
+
+
+def _escape_pointer_segment(segment: Any) -> str:
+    """Escape a JSON pointer segment per RFC 6901."""
+    return str(segment).replace("~", "~0").replace("/", "~1")
+
+
+def _mask_instance_path(instance_path: Any, schema_path: Any) -> List[str]:
+    """
+    Turn a validation error's instance path into pointer segments that cannot carry message content.
+
+    Array indexes are kept. A name is kept only when the schema declares it under `properties` at the
+    matching step of the schema path; any other key (reached through additionalProperties,
+    patternProperties, unevaluatedProperties, and similar) becomes `*`.
+    """
+    schema = list(schema_path)
+    position = 0
+    segments: List[str] = []
+
+    for segment in instance_path:
+        if isinstance(segment, int):
+            segments.append(str(segment))
+            continue
+
+        label = "*"
+        for index in range(position, len(schema)):
+            keyword = schema[index]
+            if keyword == "properties":
+                if index + 1 < len(schema) and schema[index + 1] == segment:
+                    label = segment
+                position = index + 2
+                break
+            if keyword == "patternProperties":
+                position = index + 2
+                break
+            if keyword in ("additionalProperties", "unevaluatedProperties"):
+                position = index + 1
+                break
+        segments.append(label)
+
+    return segments
+
+
+def _schema_failure_entries(error: Any) -> List[Tuple[str, str]]:
+    """
+    (message location, schema location) pairs for one validation error.
+
+    Built from paths only; the validator's own message is never used because it embeds values.
+    """
+    schema_path = list(error.absolute_schema_path)
+    schema_location = "#/" + "/".join(_escape_pointer_segment(part) for part in schema_path) if schema_path else "#"
+    segments = _mask_instance_path(error.absolute_path, schema_path)
+
+    if error.validator == "required" and isinstance(error.instance, dict) and isinstance(error.validator_value, list):
+        # Missing property names come from the schema, not from the message
+        names = [name for name in error.validator_value if isinstance(name, str) and name not in error.instance]
+        if names:
+            return [
+                ("/" + "/".join(_escape_pointer_segment(part) for part in segments + [name]), schema_location)
+                for name in names
+            ]
+
+    return [("/" + "/".join(_escape_pointer_segment(part) for part in segments), schema_location)]
+
+
+def _check_schema_references(schema: Dict[str, Any], validator_class: Any, registry: Registry) -> None:
+    """
+    Resolve every reference of the schema the way jsonschema does when it validates a message.
+
+    Starts at the root resource, follows each $ref/$dynamicRef through the registry (which has no
+    retrieval, so remote documents are never fetched), and walks every subschema with the base URI
+    that jsonschema would use (nested $id resources, anchors, JSON pointers inside a resource).
+    Raises when a reference cannot be resolved. Subschemas that no message may reach are checked too.
+    """
+    specification = referencing.jsonschema.specification_with(
+        dialect_id=validator_class.ID_OF(validator_class.META_SCHEMA) or "urn:unknown-dialect",
+        default=Specification.OPAQUE,
+    )
+    seen: Set[int] = set()
+
+    def walk(node: Any, resolver: Any) -> None:
+        if not isinstance(node, dict) or id(node) in seen:
+            return
+        seen.add(id(node))
+
+        for keyword in ("$ref", "$dynamicRef"):
+            reference = node.get(keyword)
+            if isinstance(reference, str):
+                resolved = resolver.lookup(reference)
+                walk(resolved.contents, resolved.resolver)
+
+        for subresource in specification.create_resource(node).subresources():
+            walk(subresource.contents, resolver.in_subresource(subresource))
+
+    walk(schema, registry.resolver_with_root(specification.create_resource(schema)))
 
 
 class AzureServiceBusInputExecutor(InputExecutor):
@@ -32,6 +141,15 @@ class AzureServiceBusInputExecutor(InputExecutor):
     hand-off fails or the crawl ends without confirmation, so Service Bus redelivers it
     and dead-letters it after the entity's maximum delivery count. Messages that cannot
     be mapped (invalid body, missing or disallowed blob reference) are dead-lettered.
+
+    Optional content checks isolate well-formed messages that do not meet the pipeline's intake
+    contract. They run after the body is parsed and before the content item is created (and before
+    blob reference mapping). A message that fails them is dead-lettered with reason
+    "ContentValidationFailed" (or abandoned when dead_letter_invalid_messages is false). The
+    description lists only failing locations (configured paths, schema-declared property names,
+    array indexes, schema locations), at most 10 plus the omitted count and 4,096 characters, and
+    never field values, message keys, or allowed values. A body that is not valid UTF-8 keeps the
+    "InvalidMessage" reason.
 
     Configuration (settings dict):
         - fully_qualified_namespace (str): Namespace name, host name or endpoint (supports ${ENV_VAR})
@@ -53,7 +171,14 @@ class AzureServiceBusInputExecutor(InputExecutor):
           (source_type "azure_blob", source_name = storage account). Default: None
         - allowed_blob_storage_account (str): Storage account blob references must name.
           Required when blob_reference_field is set. Default: None
-        - dead_letter_invalid_messages (bool): Dead-letter unmappable messages (else abandon). Default: True
+        - dead_letter_invalid_messages (bool): Dead-letter unmappable messages and messages that fail the
+          content checks (else abandon). Default: True
+        - required_fields (list[str] | str): Dot paths (object keys only) in the JSON body that must exist and
+          be non-empty (null, blank text, [] and {} are empty; 0 and false are present). A list or
+          comma-separated text. Default: None
+        - json_schema (dict | str): JSON schema the parsed body must satisfy: an object, JSON text, or
+          ${ENV_VAR} holding JSON text. Checked at creation; every $ref must resolve inside the schema
+          itself (remote documents are never fetched). Default: None
 
     Output (crawl):
         Content with id.canonical_id/unique_id = message ID (or "sb-<sequence number>"),
@@ -105,6 +230,11 @@ class AzureServiceBusInputExecutor(InputExecutor):
                 f"{self.id}: allowed_blob_storage_account is required when blob_reference_field is set"
             )
 
+        # Content checks (opt-in): required fields and a JSON schema, validated when the executor is created
+        self.required_fields = self._parse_required_fields(self.get_setting("required_fields", default=None))
+        self._schema_validator = self._build_schema_validator(self.get_setting("json_schema", default=None))
+        self._content_checks_enabled = bool(self.required_fields) or self._schema_validator is not None
+
         # Connector (validates namespace and credential settings)
         connector_settings: Dict[str, Any] = {
             "credential_type": self.get_setting("credential_type", default="default_azure_credential"),
@@ -132,6 +262,80 @@ class AzureServiceBusInputExecutor(InputExecutor):
                 f"AzureServiceBusInputExecutor {self.id} initialized: source={self._source_name}, "
                 f"batch_size={self.batch_size}, max_results={self.max_results}"
             )
+
+    # ------------------------------------------------------------------
+    # Content check settings
+    # ------------------------------------------------------------------
+
+    def _parse_required_fields(self, value: Any) -> List[List[str]]:
+        """Parse required_fields (list or comma-separated text of dotted paths) into path segments."""
+        if value is None:
+            return []
+
+        message = (
+            f"{self.id}: required_fields must be a list of non-empty dotted paths "
+            f"(or comma-separated text), for example 'incident.id, severity'"
+        )
+        if isinstance(value, str):
+            entries: List[Any] = value.split(",")
+        elif isinstance(value, (list, tuple)):
+            entries = list(value)
+        else:
+            raise ValueError(message)
+
+        paths: List[List[str]] = []
+        for entry in entries:
+            if not isinstance(entry, str):
+                raise ValueError(message)
+            path = entry.strip()
+            segments = path.split(".")
+            if not path or any(not segment.strip() for segment in segments):
+                raise ValueError(message)
+            paths.append(segments)
+        return paths
+
+    def _build_schema_validator(self, value: Any):
+        """
+        Build the JSON schema validator from json_schema (object or JSON text).
+
+        Errors name the executor and the setting only: they never carry the schema content.
+        """
+        if value is None:
+            return None
+
+        schema = value
+        if isinstance(value, str):
+            try:
+                schema = json.loads(value)
+            except ValueError:
+                raise ValueError(f"{self.id}: json_schema is not valid JSON text") from None
+        if not isinstance(schema, dict):
+            raise ValueError(f"{self.id}: json_schema must be a JSON object")
+
+        invalid_schema = f"{self.id}: json_schema is not a valid JSON schema"
+        if not isinstance(schema.get("$schema", ""), str):
+            raise ValueError(f"{invalid_schema} (rule: $schema must be a string)")
+
+        try:
+            validator_class = validator_for(schema)
+            validator_class.check_schema(schema)
+        except SchemaError as e:
+            rule = "/".join(str(part) for part in e.schema_path) or "root"
+            raise ValueError(f"{invalid_schema} (rule: {rule})") from None
+        except Exception:
+            raise ValueError(invalid_schema) from None
+
+        # An empty registry has no retrieval: remote documents are never fetched. References that
+        # jsonschema could not resolve while validating a message are rejected now, not per message.
+        registry = Registry()
+        try:
+            _check_schema_references(schema, validator_class, registry)
+        except Exception:
+            raise ValueError(
+                f"{self.id}: json_schema contains a $ref that cannot be resolved inside the schema"
+            ) from None
+
+        return validator_class(schema, registry=registry)
 
     # ------------------------------------------------------------------
     # Crawl and settlement
@@ -256,14 +460,18 @@ class AzureServiceBusInputExecutor(InputExecutor):
             f"sequence_number={getattr(message, 'sequence_number', None)}"
         )
 
-    async def _reject_message(self, message: Any, problem: Optional[str]) -> None:
-        """Dead-letter (or abandon) a message that cannot be mapped to content."""
-        description = problem or "Message could not be mapped to content"
+    async def _reject_message(self, message: Any, problem: Union[None, str, _Rejection]) -> None:
+        """Dead-letter (or abandon) a message that cannot be mapped to content or fails the content checks."""
+        if isinstance(problem, _Rejection):
+            reason, description = problem.reason, problem.description
+        else:
+            reason, description = _INVALID_MESSAGE_REASON, problem or "Message could not be mapped to content"
+
         try:
             if self.dead_letter_invalid_messages:
                 await self._receiver.dead_letter_message(
                     message,
-                    reason=_INVALID_MESSAGE_REASON,
+                    reason=reason,
                     error_description=description,
                 )
             else:
@@ -277,6 +485,10 @@ class AzureServiceBusInputExecutor(InputExecutor):
         logger.warning(
             f"{self.id}: invalid message {self._message_ref(message)} from '{self._source_name}': {description}"
         )
+
+    @staticmethod
+    def _problem_text(problem: Union[None, str, _Rejection]) -> Optional[str]:
+        return problem.description if isinstance(problem, _Rejection) else problem
 
     async def process_input(
         self,
@@ -305,7 +517,7 @@ class AzureServiceBusInputExecutor(InputExecutor):
                     )
                     continue
                 if content is None:
-                    logger.debug(f"{self.id}: skipping peeked invalid message: {problem}")
+                    logger.debug(f"{self.id}: skipping peeked invalid message: {self._problem_text(problem)}")
                     continue
                 content.data["service_bus"]["peeked"] = True
                 contents.append(content)
@@ -325,8 +537,12 @@ class AzureServiceBusInputExecutor(InputExecutor):
     # Message mapping
     # ------------------------------------------------------------------
 
-    def _map_message(self, message: Any) -> Tuple[Optional[Content], Optional[str]]:
-        """Map a Service Bus message to Content. Returns (content, None) or (None, problem)."""
+    def _map_message(self, message: Any) -> Tuple[Optional[Content], Union[None, str, _Rejection]]:
+        """
+        Map a Service Bus message to Content. Returns (content, None) or (None, problem).
+
+        The problem is a text (reason InvalidMessage) or a _Rejection (content checks failed).
+        """
         try:
             text = self._read_body(message)
         except UnicodeDecodeError:
@@ -334,13 +550,20 @@ class AzureServiceBusInputExecutor(InputExecutor):
 
         body: Any = text
         parsed: Any = text
+        is_json = False
         try:
             parsed = json.loads(text)
+            is_json = True
             if self.parse_json_body:
                 body = parsed
         except (ValueError, TypeError):
             if self.require_json_body:
                 return None, "Message body is not valid JSON"
+
+        if self._content_checks_enabled:
+            failures = self._check_content(parsed, is_json)
+            if failures:
+                return None, _Rejection(_CONTENT_VALIDATION_REASON, self._describe_failures(failures))
 
         blob_reference: Optional[Dict[str, Optional[str]]] = None
         if self.blob_reference_field:
@@ -391,6 +614,71 @@ class AzureServiceBusInputExecutor(InputExecutor):
             errors=[]
         ))
         return content, None
+
+    # ------------------------------------------------------------------
+    # Content checks
+    # ------------------------------------------------------------------
+
+    def _check_content(self, parsed: Any, is_json: bool) -> List[str]:
+        """
+        Check the parsed body against required_fields (and json_schema).
+
+        Returns failure entries made of configured paths and locations only: never values or message keys.
+        """
+        if not is_json:
+            return ["message body is not a JSON document"]
+
+        failures = [
+            f"missing or empty: {'.'.join(path)}"
+            for path in self.required_fields
+            if self._is_missing_or_empty(parsed, path)
+        ]
+
+        if self._schema_validator is not None:
+            schema_failures = set()
+            for error in self._schema_validator.iter_errors(parsed):
+                schema_failures.update(_schema_failure_entries(error))
+            failures.extend(
+                f"{location} [{schema_location}]" for location, schema_location in sorted(schema_failures)
+            )
+
+        return failures
+
+    @staticmethod
+    def _is_missing_or_empty(body: Any, path: List[str]) -> bool:
+        """True when the dotted path (object keys only) is absent or holds null, blank text, [] or {}."""
+        value = body
+        for key in path:
+            if isinstance(value, dict) and key in value:
+                value = value[key]
+            else:
+                return True
+
+        if value is None:
+            return True
+        if isinstance(value, str):
+            return not value.strip()
+        return isinstance(value, (list, dict)) and not value
+
+    @staticmethod
+    def _describe_failures(failures: List[str]) -> str:
+        """
+        Join failures into a dead-letter description: at most 10 entries, the omitted count, bounded length.
+
+        The omitted-count suffix is built first and kept whole; only the joined entries are cut
+        (with "...") so that the total never exceeds the limit.
+        """
+        unique = list(dict.fromkeys(failures))
+        listed = unique[:_MAX_LISTED_FAILURES]
+        omitted = len(unique) - len(listed)
+
+        suffix = f" (+{omitted} more)" if omitted > 0 else ""
+        entries = "Content validation failed: " + "; ".join(listed)
+
+        room = _MAX_DESCRIPTION_LENGTH - len(suffix)
+        if len(entries) > room:
+            entries = entries[:room - 3] + "..."
+        return entries + suffix
 
     @staticmethod
     def _text(value: Any) -> Optional[str]:

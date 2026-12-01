@@ -8,6 +8,7 @@ This sample shows how a pipeline receives messages from an Azure Service Bus que
 - **Service Bus output** (`azure_service_bus_output`): sends one message per content item as JSON or a CloudEvents envelope
 - **Entra ID authentication**: uses the ContentFlow Azure credential, no connection string
 - **Safe settlement**: in a vault, messages are completed only after the processing task is queued
+- **Content checks (optional)**: required fields and a JSON schema dead-letter incomplete messages at intake, without exposing their content
 
 ## Prerequisites
 
@@ -74,6 +75,39 @@ To send a large payload (claim check), store it in Blob Storage and send a refer
 
 The reference is either an object with `container` and `path` (and an optional `account`, which must equal the allowed account) or a blob URL `https://<account>.blob.<suffix>/<container>/<path>` whose account must equal the allowed account. The executor maps it to the content identifier (`source_type: azure_blob`, `source_name` = the storage account, `container`, `path`), so an `azure_blob_content_retriever` executor later in the pipeline can fetch the file (see sample `09-blob-input`); `data["service_bus"]["source"]` keeps the `<namespace>/<entity>` origin. The ContentFlow identity needs read access (for example **Storage Blob Data Reader**) on that storage account. Any mapping error, including a missing or disallowed reference, dead-letters the message with reason `InvalidMessage`.
 
+### Content checks (optional)
+
+By default every well-formed message starts an execution. To isolate messages that are well-formed but incomplete (for example an event without its identifier), declare what a message must carry:
+
+```yaml
+- id: receive
+  type: azure_service_bus_input
+  settings:
+    fully_qualified_namespace: "${SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE}"
+    queue_name: "${SERVICE_BUS_INPUT_QUEUE_NAME}"
+    required_fields: ["incident.id", "severity"]   # or "incident.id, severity"
+    json_schema:                                    # an object, JSON text, or "${ENV_VAR}" holding JSON text
+      type: object
+      properties:
+        severity:
+          enum: ["low", "medium", "high"]
+```
+
+| Setting | Behavior |
+|---|---|
+| `required_fields` | Dot paths into the JSON body (object keys only) that must exist and be non-empty. `null`, blank text, an empty list, and an empty object count as empty; `0` and `false` are present |
+| `json_schema` | A JSON schema the parsed body must satisfy (the dialect it declares in `$schema`, otherwise the latest supported; `format` is not asserted). The schema is checked when the executor is created, and every `$ref` must resolve inside the schema itself (remote documents are never fetched) |
+
+The checks run after the body is parsed and before the content item is created. A message that fails is dead-lettered with reason `ContentValidationFailed` (abandoned when `dead_letter_invalid_messages` is `false`) and starts no execution. That settlement applies to worker runs (a pipeline attached to a vault). When the pipeline runs in-process, as the script of this sample does, the executor only peeks: a failing message is skipped without being settled, so it stays in the queue and nothing is dead-lettered or abandoned. With checks configured, a body that is not JSON fails them (`require_json_body: true` keeps the reason `InvalidMessage`); a body that is not valid UTF-8 keeps `InvalidMessage`. Messages that pass, and pipelines without these settings, behave as before.
+
+The dead-letter description lists only failing locations: required paths as configured, and for schema failures the message location and the schema location. It never contains field values, allowed values, or message keys that the schema does not declare (shown as `*`), and it is capped at 10 entries plus the number omitted, and at 4,096 characters:
+
+```text
+Content validation failed: missing or empty: incident.id; /severity [#/properties/severity/enum]
+```
+
+The executor's log records for a rejected message follow the same rule: they carry the message ID, the sequence number, and this description, never the body.
+
 ## Output message format
 
 | Setting | Behavior |
@@ -92,10 +126,13 @@ When the pipeline is the input of an enabled vault, the source worker receives m
 | Processing task queued | Message completed |
 | Creating or queuing the task fails, or the crawl ends before hand-off | Message abandoned; Service Bus redelivers it and dead-letters it after the queue's maximum delivery count |
 | Message cannot be mapped (invalid JSON when required, missing or disallowed blob reference, any other mapping error) | Message dead-lettered with reason `InvalidMessage` |
+| Message fails the optional content checks (`required_fields`, `json_schema`) | Message dead-lettered with reason `ContentValidationFailed` (abandoned when `dead_letter_invalid_messages` is `false`) |
 
 Use `batch_size: 1` (the default) so each message becomes its own execution.
 
 **Delivery is at-least-once.** If completing a message fails after the hand-off (lock lost, connection error), Service Bus redelivers it and it is processed again. Make consumers idempotent by message ID.
+
+**Duplicate detection (on by default).** Producers retry, so the same message can arrive more than once. The deployed queues are created with duplicate detection: Service Bus discards a message whose message ID was already seen within a time window (10 minutes by default). `SERVICE_BUS_DUPLICATE_DETECTION=false` turns it off (accepted values `true` or `false`). It has effect only when producers set the message ID to a business key (for example the event or incident identifier). Service Bus lets you set it only when a queue is created: queues that were created without it need `SERVICE_BUS_DUPLICATE_DETECTION=false` (or must be recreated, or new queue names used), because changing it on existing queues fails provisioning with error 40000. The Basic tier does not support it, and a longer window reduces throughput. See [Duplicate detection](../../../infra/README.md#duplicate-detection-on-by-default).
 
 **Polling interval.** The worker reads `polling_interval_seconds` from the saved pipeline when it first schedules it. If the setting is absent it uses the worker's `DEFAULT_POLLING_INTERVAL_SECONDS` (60 seconds when the deployment sets it in App Configuration, as the basic-mode post-provision hook does, otherwise the code default of 300), not the catalog default, so set it explicitly. Only pipelines attached to a vault are polled, and the scheduler's check interval (`SCHEDULER_SLEEP_INTERVAL_SECONDS`, 5 seconds by default) is the lower bound.
 
@@ -103,5 +140,5 @@ Use `batch_size: 1` (the default) so each message becomes its own execution.
 
 1. **Peek-lock receive**: a message is locked while ContentFlow hands it off, never deleted before the work is queued
 2. **Claim check**: large payloads stay in Blob Storage; the message carries a reference to an allowed storage account
-3. **Deterministic message IDs**: duplicate output messages can be detected by consumers (delivery is at-least-once)
-4. **Dead-letter queues**: monitor them for invalid or repeatedly failing messages
+3. **Deterministic message IDs**: duplicate output messages can be detected by consumers (delivery is at-least-once), and the deployed queues discard repeated message IDs by default (duplicate detection)
+4. **Dead-letter queues**: monitor them for invalid, incomplete (`ContentValidationFailed`), or repeatedly failing messages
