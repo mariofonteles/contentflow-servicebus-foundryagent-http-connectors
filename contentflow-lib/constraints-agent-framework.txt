@@ -1,0 +1,45 @@
+# pip constraints for the agent-framework packages (used by the API and worker Dockerfiles).
+#
+# Why this file exists:
+#   contentflow-lib depends on agent-framework==1.0.0. The only subpackage versions
+#   that are compatible with agent-framework-core 1.0.0 are pre-releases
+#   (for example 1.0.0b260402), and pip skips pre-releases unless a requirement
+#   names one explicitly, so a clean `pip install -e .` fails with a resolution
+#   conflict. uv resolves them, and the result is recorded in uv.lock. These pins
+#   copy the agent-framework* versions from uv.lock so that pip installs the same set.
+#
+# How it is used:
+#   pip install -c constraints-agent-framework.txt -e .
+#   pip install -c /app/contentflow-lib/constraints-agent-framework.txt -r requirements.txt
+#
+# How to refresh it (after `uv lock` or any change of the agent-framework version in pyproject.toml):
+#   Copy every `[[package]]` entry of uv.lock whose name starts with `agent-framework`
+#   as `name==version`, one per line, sorted by name, and replace the pins below, keeping
+#   this header. infra/README.md ("Refreshing the agent-framework constraints file") has a
+#   short Python snippet that prints the lines.
+
+agent-framework==1.0.0
+agent-framework-a2a==1.0.0b260402
+agent-framework-ag-ui==1.0.0b260402
+agent-framework-anthropic==1.0.0b260402
+agent-framework-azure-ai-search==0.0.0a1
+agent-framework-azure-cosmos==1.0.0b260402
+agent-framework-azurefunctions==1.0.0b260402
+agent-framework-bedrock==1.0.0b260402
+agent-framework-chatkit==1.0.0b260402
+agent-framework-claude==1.0.0b260402
+agent-framework-copilotstudio==1.0.0b260402
+agent-framework-core==1.0.0
+agent-framework-declarative==1.0.0b260402
+agent-framework-devui==1.0.0b260402
+agent-framework-durabletask==1.0.0b260402
+agent-framework-foundry==1.0.0
+agent-framework-foundry-local==1.0.0b260402
+agent-framework-github-copilot==1.0.0b260402
+agent-framework-lab==1.0.0b251024
+agent-framework-mem0==1.0.0b260402
+agent-framework-ollama==1.0.0b260402
+agent-framework-openai==1.0.0
+agent-framework-orchestrations==1.0.0b260402
+agent-framework-purview==1.0.0b260402
+agent-framework-redis==1.0.0b260402
