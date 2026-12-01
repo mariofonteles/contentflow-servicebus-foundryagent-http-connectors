@@ -145,7 +145,7 @@ class FanInAggregator(BaseExecutor):
             
     async def _merge_content_batches(
         self,
-        input: Union[List[Content], List[List[Content]]]
+        input: Union[Content, List[Content], List[List[Content]]]
     ) -> Union[Content, List[Content]]:
         """
         Merge content batches.
@@ -155,11 +155,17 @@ class FanInAggregator(BaseExecutor):
         of a field based on it's name is kept.
         
         Args:
-            input: The list of content items or list of list of content items to merge
+            input: A single content item, a list of content items or a list of
+                list of content items to merge. A single content item is
+                aggregated like a list with one item.
         
         Returns:
             The merged content item or list of content items
         """
+        
+        # A single content item is a batch of one
+        if isinstance(input, Content):
+            input = [input]
         
         content_items: List[Content] = []
         # Process input if it's a list of lists
@@ -202,21 +208,23 @@ class FanInAggregator(BaseExecutor):
         ctx: WorkflowContext[Union[Content, List[Content]], Union[Content, List[Content]]]
     ) -> Union[Content, List[Content]]:
         """
-        Process a single content item or a list of content items.
+        Aggregate a single content item or a list of content items.
         
-        This method must be implemented by subclasses to define the
-        specific content processing logic.
+        The workflow engine picks the handler by the type of the incoming
+        message, and the inherited ``handle_content`` handler of the base
+        executor accepts a single content item and a list of content items
+        (the shape of a join of branches that each send one item). It calls
+        this method, so the aggregation is the same as in
+        ``handle_multiple_edge_input``: a single item is aggregated like a list
+        with one item.
         
         Args:
-            input: The content item or list of content items to process
+            input: The content item or list of content items to aggregate
             ctx: The workflow execution context providing access to:
                 - Shared state
                 - Message passing capabilities
         
         Returns:
-            The processed content item or a list of processed content items
-            
-        Raises:
-            Exception: If processing fails and fail_on_error is True
+            The aggregated list of content items
         """
-        raise NotImplementedError("This method is not implemented, the other handler method should be used.")
+        return await self._merge_content_batches(input)
