@@ -1475,6 +1475,31 @@ def test_catalog_requires_the_url():
         config.validate_settings({"token_scope": SCOPE})
 
 
+async def test_http_output_fails_the_pipeline_when_the_call_fails(local_endpoint, fake_credential, fake_time):
+    """A step created from the `http_output` catalog entry stops the run on a failed call instead of continuing."""
+    from contentflow.executors.executor_config import ExecutorInstanceConfig
+    from contentflow.executors.executor_registry import ExecutorRegistry
+
+    local_endpoint.script("/hook", Reply(400, json_body={"error": "rejected"}))
+    registry = ExecutorRegistry.load_default_catalog()
+    executor = registry.create_executor_instance(
+        "http_output",
+        ExecutorInstanceConfig(
+            id="deliver",
+            type="http_output",
+            settings={"url": local_endpoint.url("/hook"), "token_scope": SCOPE, "max_retries": 0, "async_polling": False},
+        ),
+    )
+    assert isinstance(executor, HttpRequestExecutor)
+    assert executor.continue_on_error is False
+    fake_time.install(executor)
+
+    content = _make_content({})
+    with pytest.raises(HttpRequestError):
+        await _run(executor, content)
+    assert _record(content)["status"] == "failed"
+
+
 # ---------------------------------------------------------------------------
 # No secrets in logs or results
 # ---------------------------------------------------------------------------

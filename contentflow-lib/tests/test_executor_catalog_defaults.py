@@ -46,6 +46,27 @@ def test_http_request_catalog_entry_is_present():
     assert "http_request" in {executor.get("id") for executor in _load_executors()}
 
 
+def test_http_output_entry_is_http_request_as_an_output_step():
+    """`http_output` is the same executor and settings as `http_request`, listed as an output that fails the pipeline on error."""
+    by_id = {executor["id"]: executor for executor in _load_executors()}
+    request, output = by_id["http_request"], by_id["http_output"]
+
+    assert output["category"] == "output"
+    assert (output["module_path"], output["class_name"]) == (request["module_path"], request["class_name"])
+    assert output["settings_schema"]["fail_pipeline_on_error"]["default"] is True
+    assert output["settings_schema"]["continue_on_error"]["default"] is False
+
+    # Only the two error defaults differ, so the entries cannot drift apart.
+    def without_error_defaults(schema):
+        trimmed = {name: dict(setting) for name, setting in schema.items()}
+        for name in ("fail_pipeline_on_error", "continue_on_error"):
+            trimmed[name].pop("default", None)
+            trimmed[name].pop("description", None)
+        return trimmed
+
+    assert without_error_defaults(output["settings_schema"]) == without_error_defaults(request["settings_schema"])
+
+
 @pytest.mark.parametrize("applied_default", [False, True], ids=["settings_absent", "catalog_null_default_applied"])
 def test_http_request_executor_builds_with_empty_optional_settings(applied_default):
     """Without the object/list settings, or with the null catalog default applied, the executor builds with empty values."""

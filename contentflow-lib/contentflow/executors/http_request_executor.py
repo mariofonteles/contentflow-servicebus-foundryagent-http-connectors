@@ -5,6 +5,10 @@ Calls one configured HTTP endpoint for every content item (typically an Azure
 Logic App Request trigger or an Azure REST API), authenticating with a Microsoft
 Entra token of the ContentFlow identity, and stores the outcome in
 ``content.data[output_field]``.
+
+The catalog lists this executor twice: ``http_request`` (transform; a failed call
+is recorded and the run continues) and ``http_output`` (output; a failed call fails
+the run by default), for the delivery step at the end of a pipeline.
 """
 
 import asyncio

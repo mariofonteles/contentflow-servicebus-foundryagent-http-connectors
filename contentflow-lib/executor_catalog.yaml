@@ -7262,3 +7262,249 @@ executor_catalog:
       icon: "globe"
       description_short: "Call an HTTP endpoint per item (Logic Apps, Azure REST APIs)"
       description_long: "Calls one configured HTTP endpoint for every content item, for example an Azure Logic App with a Request trigger or an Azure REST API, and stores {status, http_status, body, error, elapsed_ms} in the item. Authenticates with a Microsoft Entra token of the ContentFlow identity (no secrets in the pipeline), builds the JSON body and query from item fields, follows asynchronous 202 + Location operations only on allowed hosts, and retries throttling and server errors. Use a whole ${ENV_VAR} for the address and for secret header values. For Logic Apps called with a token, use the trigger address without its shared access signature. Retried POST requests are sent again, so add an idempotency key to the body when needed."
+
+  - id: http_output
+    name: "HTTP Output"
+    description: "Send each content item to an HTTP endpoint as the delivery step of a pipeline, for example a Logic App that sends a notification or starts an action, or a webhook. Same executor and settings as HTTP Request, listed as an output: by default a failed call fails the pipeline run instead of continuing. Authenticates with a Microsoft Entra token of the ContentFlow identity and follows asynchronous 202 + Location operations. Setting values written as a whole ${ENV_VAR} are resolved from the environment; embedded placeholders are rejected."
+    module_path: contentflow.executors.http_request_executor
+    class_name: HttpRequestExecutor
+    tags: [http, rest, api, logic-apps, webhook, azure, integration, entra, polling, output]
+    category: "output"
+    version: "1.0"
+
+    settings_schema:
+      # ---- Common settings ----
+      enabled:
+        type: boolean
+        title: "Enabled"
+        description: "Enable or disable this executor"
+        required: false
+        default: true
+        ui_component: "checkbox"
+
+      condition:
+        type: string
+        title: "Condition"
+        description: "Condition expression evaluated per content item; items that do not meet it pass through unchanged and no request is sent"
+        required: false
+        default: ""
+        ui_component: "textarea"
+
+      fail_pipeline_on_error:
+        type: boolean
+        title: "Fail Pipeline On Error"
+        description: "Fail the pipeline when an error is raised (on by default for this output step). Must be enabled when 'Continue On Error' is disabled"
+        required: false
+        default: true
+        ui_component: "checkbox"
+
+      debug_mode:
+        type: boolean
+        title: "Debug Mode"
+        description: "Enable debug logging of polling and retry decisions (never logs tokens, header values, bodies, or the address path and query)"
+        required: false
+        default: false
+        ui_component: "checkbox"
+
+      # ---- Request ----
+      url:
+        type: string
+        title: "URL"
+        description: "Endpoint address. Use a whole ${ENV_VAR} value (for example ${WORKFLOW_URL}) so the address is not stored in the pipeline. Must be https (http only for localhost, 127.0.0.1, or ::1) and must not contain credentials. With Microsoft Entra authentication, give a Logic App Request trigger address without its shared access signature parameters (sp, sv, sig): Logic Apps reject calls that combine both schemes"
+        required: true
+        default: ""
+        ui_component: "input"
+
+      method:
+        type: string
+        title: "Method"
+        description: "HTTP method. Retried requests are sent again: for POST, put an idempotency key in the body (a unique field of the item through 'Body Mapping', which reads content.data) or set 'Max Retries' to 0 when the endpoint is not idempotent"
+        required: false
+        default: "POST"
+        options: ["POST", "GET", "PUT", "PATCH", "DELETE"]
+        ui_component: "select"
+
+      headers:
+        type: object
+        title: "Headers"
+        description: "Static request headers (name to value). Give secret values as a whole ${ENV_VAR}; they are never logged. An Authorization header is not allowed with managed_identity"
+        required: false
+        default: null
+        ui_component: "json"
+
+      # ---- Authentication ----
+      auth_type:
+        type: string
+        title: "Authentication"
+        description: "'managed_identity' sends a Microsoft Entra bearer token of the ContentFlow identity (default Azure credential); 'none' sends no authorization"
+        required: false
+        default: "managed_identity"
+        options: ["managed_identity", "none"]
+        ui_component: "select"
+
+      token_scope:
+        type: string
+        title: "Token Scope"
+        description: "Entra scope for the token; required for managed_identity and must end with /.default, for example https://management.azure.com/.default or an application ID URI followed by /.default"
+        required: false
+        default: ""
+        ui_component: "input"
+
+      # ---- Body and query ----
+      body_mapping:
+        type: object
+        title: "Body Mapping"
+        description: "JSON body keys mapped to dotted paths in content.data, for example {\"subject\": \"document.title\"}. Missing fields (and fields whose value is null) are omitted unless 'Include Missing As Null' is enabled"
+        required: false
+        default: null
+        ui_component: "json"
+
+      body_static:
+        type: object
+        title: "Static Body Values"
+        description: "Fixed values merged into the JSON body; string values may be a whole ${ENV_VAR}. A key must not also appear in 'Body Mapping'"
+        required: false
+        default: null
+        ui_component: "json"
+
+      include_missing_as_null:
+        type: boolean
+        title: "Include Missing As Null"
+        description: "Send mapped body keys whose field is missing as null instead of omitting them"
+        required: false
+        default: false
+        ui_component: "checkbox"
+
+      query_mapping:
+        type: object
+        title: "Query Mapping"
+        description: "Query parameters mapped to dotted paths in content.data. Values are URL-encoded and added to the parameters already in the address; missing fields are omitted"
+        required: false
+        default: null
+        ui_component: "json"
+
+      # ---- Timeouts and asynchronous operations ----
+      timeout_seconds:
+        type: integer
+        title: "Request Timeout (seconds)"
+        description: "Timeout of one HTTP request"
+        required: false
+        default: 30
+        min: 1
+        ui_component: "number"
+
+      async_polling:
+        type: boolean
+        title: "Follow Asynchronous Operations"
+        description: "When the endpoint answers 202 with a Location header, poll that address with GET (same authentication, except that a Location carrying a 'sig' query parameter is polled without authorization) until a final answer or the polling limit"
+        required: false
+        default: true
+        ui_component: "checkbox"
+
+      poll_interval_seconds:
+        type: integer
+        title: "Poll Interval (seconds)"
+        description: "Wait between polls when the endpoint sends no valid Retry-After"
+        required: false
+        default: 5
+        min: 1
+        ui_component: "number"
+
+      polling_timeout_seconds:
+        type: integer
+        title: "Polling Time Limit (seconds)"
+        description: "Longest time spent polling one item; polling then ends with a failed result"
+        required: false
+        default: 300
+        min: 1
+        ui_component: "number"
+
+      allowed_hosts:
+        type: array
+        items:
+          type: string
+        title: "Allowed Hosts"
+        description: "Extra bare host names (no scheme, port, or path) that status addresses may point to, comma-separated. The host of 'URL' is always allowed; a Location on any other host is never called. Redirects are never followed"
+        required: false
+        default: null
+        ui_component: "input"
+
+      # ---- Retries ----
+      max_retries:
+        type: integer
+        title: "Max Retries"
+        description: "Retries for connection errors, timeouts, 429, and 5xx answers (other answers are final). Retries re-send the request, so use an idempotency key for non-idempotent endpoints"
+        required: false
+        default: 3
+        min: 0
+        max: 10
+        ui_component: "number"
+
+      retry_backoff_seconds:
+        type: number
+        title: "Retry Backoff (seconds)"
+        description: "Wait before the first retry; a valid Retry-After replaces it. Every wait is at least 1 second and at most 60 seconds"
+        required: false
+        default: 1
+        min: 1
+        ui_component: "number"
+
+      retry_backoff_factor:
+        type: number
+        title: "Retry Backoff Factor"
+        description: "Multiplier applied to the backoff for each further retry"
+        required: false
+        default: 2
+        min: 1
+        ui_component: "number"
+
+      # ---- Output ----
+      output_field:
+        type: string
+        title: "Output Field"
+        description: "Field in content.data that receives {status, http_status, body, error, elapsed_ms}"
+        required: false
+        default: "http_response"
+        ui_component: "input"
+
+      response_path:
+        type: string
+        title: "Response Path"
+        description: "Dotted path of the value to store as the result body from a JSON response; a missing path gives a failed result. Empty stores the whole response"
+        required: false
+        default: ""
+        ui_component: "input"
+
+      continue_on_error:
+        type: boolean
+        title: "Continue On Error"
+        description: "Write a failed result and continue with the next item. Off by default for this output step, so a failed delivery fails the run; when disabled, 'Fail Pipeline On Error' must be enabled"
+        required: false
+        default: false
+        ui_component: "checkbox"
+
+      # ---- Parallel executor settings ----
+      max_concurrent:
+        type: integer
+        title: "Max Concurrent Requests"
+        description: "Maximum number of items processed at the same time"
+        required: false
+        default: 5
+        min: 1
+        max: 50
+        increment: 1
+        ui_component: "number"
+
+      timeout_secs:
+        type: integer
+        title: "Item Timeout (seconds)"
+        description: "Pipeline limit per item. The step stops itself 5 seconds earlier with a failed 'time budget exceeded' result, so keep it above the worst case of retries and polling (the default fits the default settings)"
+        required: false
+        default: 720
+        min: 10
+        ui_component: "number"
+
+    ui_metadata:
+      icon: "globe"
+      description_short: "Deliver each item to an HTTP endpoint (Logic App, webhook); fails the run on error"
+      description_long: "Delivery step for the end of a pipeline: calls one configured HTTP endpoint for every content item, for example a Logic App with a Request trigger that sends a notification or starts an action, and stores {status, http_status, body, error, elapsed_ms} in the item. Same executor and settings as HTTP Request; by default a failed call fails the pipeline run, so a lost delivery is never reported as success. Authenticates with a Microsoft Entra token of the ContentFlow identity, follows asynchronous 202 + Location operations only on allowed hosts, and retries throttling and server errors. Use a whole ${ENV_VAR} for the address. For Logic Apps called with a token, use the trigger address without its shared access signature. Retried POST requests are sent again, so add an idempotency key to the body when needed."

@@ -87,7 +87,7 @@ Executors are reusable, configurable processors that operate on `Content` object
 | **Extraction** | `pdf_extractor`, `azure_document_intelligence_extractor`, `word_extractor`, `excel_extractor` |
 | **Processing** | `recursive_text_chunker`, `entity_extraction_executor`, `sentiment_analysis_executor`, `field_mapper_executor`, `http_request` |
 | **AI/ML** | `azure_openai_embeddings_executor`, `azure_openai_agent_executor`, `foundry_agent`, `content_classifier_executor` |
-| **Output** | `azure_blob_writer`, `ai_search_index_uploader` |
+| **Output** | `azure_blob_writer`, `ai_search_index_uploader`, `http_output` (the `http_request` executor as a delivery step that fails the run on error) |
 
 ### Content Model
 
