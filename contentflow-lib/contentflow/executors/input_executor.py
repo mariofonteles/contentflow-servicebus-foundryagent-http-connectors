@@ -157,6 +157,17 @@ class InputExecutor(BaseExecutor, ABC):
         """
         raise NotImplementedError("Subclasses must implement crawl method")
     
+    async def acknowledge_batch(
+        self,
+        batch: List[Content],
+        succeeded: bool,
+        error: Optional[str] = None
+    ) -> None:
+        """Optional hook called by the source worker after a yielded batch is handed off (succeeded) or fails; no-op by default."""
+    
+    async def end_crawl(self) -> None:
+        """Optional hook called by the source worker when a crawl ends, fails, or is stopped; no-op by default."""
+    
     # async def crawl_all(
     #     self,
     #     checkpoint_timestamp: Optional[datetime] = None

@@ -91,6 +91,9 @@ class InputSourceWorker:
         # Key: pipeline_id, Value: vault_id
         self.pipeline_vaults: Dict[str, str] = {}
         
+        # Input executor of the crawl in progress (used for acknowledge/end-crawl hooks)
+        self._active_input_executor: Optional[InputExecutor] = None
+        
         # Track polling intervals per pipeline
         # Key: pipeline_id, Value: polling_interval_seconds
         self.pipeline_intervals: Dict[str, int] = {}
@@ -448,33 +451,47 @@ class InputSourceWorker:
             tasks_created = 0
             
             # Execute input executor to discover content
-            async for content_items in self._execute_input_executor(pipeline_id=pipeline_id, 
-                                                                    pipeline_name=pipeline_name, 
-                                                                    executor_config=input_executor_config, 
-                                                                    checkpoint_timestamp=checkpoint_timestamp):
-                if content_items is None:
-                    logger.debug(f"{self.name}: no content discovered from pipeline {pipeline_name}")
-                    self._create_no_content_discovered_execution_record(pipeline_id, pipeline_name)
-                    break
-            
-                logger.debug(f"{self.name}: discovered {len(content_items)} content items")
+            self._active_input_executor = None
+            crawl = self._execute_input_executor(pipeline_id=pipeline_id, 
+                                                 pipeline_name=pipeline_name, 
+                                                 executor_config=input_executor_config, 
+                                                 checkpoint_timestamp=checkpoint_timestamp)
+            try:
+                async for content_items in crawl:
+                    if content_items is None:
+                        logger.debug(f"{self.name}: no content discovered from pipeline {pipeline_name}")
+                        self._create_no_content_discovered_execution_record(pipeline_id, pipeline_name)
+                        break
                 
-                # Skip if no content, this might be the case if content is retrieved from the source but filtered out by the input executor
-                if len(content_items) == 0:
-                    continue
-                
-                # Create processing tasks for each content item
+                    logger.debug(f"{self.name}: discovered {len(content_items)} content items")
+                    
+                    # Skip if no content, this might be the case if content is retrieved from the source but filtered out by the input executor
+                    if len(content_items) == 0:
+                        continue
+                    
+                    # Create processing tasks for each content item
+                    task_error: Optional[Exception] = None
+                    try:
+                        self._create_processing_task(pipeline, content_items, executor_id)
+                        logger.debug(f"{self.name}: queued processing task for content with {len(content_items)} items")
+                        
+                        tasks_created += 1
+                    except Exception as e:
+                        logger.error(f"{self.name}: failed to create processing task: {e}")
+                        logger.exception(e)
+                        task_error = e
+                    
+                    await self._acknowledge_batch(content_items, task_error)
+                        
+                    if self.stop_event.is_set():
+                        break
+            finally:
+                # Close the crawl generator, then always release the executor's source resources
                 try:
-                    self._create_processing_task(pipeline, content_items, executor_id)
-                    logger.debug(f"{self.name}: queued processing task for content with {len(content_items)} items")
-                    
-                    tasks_created += 1
+                    await crawl.aclose()
                 except Exception as e:
-                    logger.error(f"{self.name}: failed to create processing task: {e}")
-                    logger.exception(e)
-                    
-                if self.stop_event.is_set():
-                    break
+                    logger.error(f"{self.name}: error closing crawl generator: {e}")
+                await self._end_crawl()
             
             logger.info(f"{self.name}: created {tasks_created} processing tasks for pipeline {pipeline_name}")
             
@@ -485,6 +502,31 @@ class InputSourceWorker:
             
         except Exception as e:
             logger.error(f"{self.name}: error processing pipeline {pipeline_name}: {e}")
+            logger.exception(e)
+    
+    async def _acknowledge_batch(self, content_items: List[Content], error: Optional[Exception]):
+        """Tell the input executor whether the batch was handed off; hook errors never break the loop."""
+        executor = self._active_input_executor
+        if executor is None:
+            return
+        try:
+            if error is None:
+                await executor.acknowledge_batch(content_items, True)
+            else:
+                await executor.acknowledge_batch(content_items, False, str(error))
+        except Exception as e:
+            logger.error(f"{self.name}: acknowledge_batch hook failed: {e}")
+            logger.exception(e)
+    
+    async def _end_crawl(self):
+        """Call the input executor end_crawl hook once the crawl is over; errors are logged only."""
+        executor, self._active_input_executor = self._active_input_executor, None
+        if executor is None:
+            return
+        try:
+            await executor.end_crawl()
+        except Exception as e:
+            logger.error(f"{self.name}: end_crawl hook failed: {e}")
             logger.exception(e)
     
     def _find_input_executor(self, pipeline: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -546,6 +588,9 @@ class InputSourceWorker:
                                                      pipeline_name=pipeline_name, 
                                                      error_message=f"{self.name}: failed to create executor of type {executor_type}, got {executor} which is not an InputExecutor.")
                 return
+            
+            # Expose the executor to the batch loop for acknowledge/end-crawl hooks
+            self._active_input_executor = executor
             
             # Execute to discover content
             async for batch, has_more in executor.crawl(checkpoint_timestamp=checkpoint_timestamp):

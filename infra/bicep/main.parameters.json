@@ -55,6 +55,21 @@
     },
     "existingAppInsightsId": {
       "value": "${EXISTING_APP_INSIGHTS_ID=}"
+    },
+    "enableServiceBus": {
+      "value": "${ENABLE_SERVICE_BUS}"
+    },
+    "serviceBusSkuName": {
+      "value": "${SERVICE_BUS_SKU=}"
+    },
+    "serviceBusInputQueueName": {
+      "value": "${SERVICE_BUS_INPUT_QUEUE=contentflow-input}"
+    },
+    "serviceBusOutputQueueName": {
+      "value": "${SERVICE_BUS_OUTPUT_QUEUE=contentflow-output}"
+    },
+    "existingServiceBusPrivateDnsZoneId": {
+      "value": "${EXISTING_SERVICE_BUS_PRIVATE_DNS_ZONE_ID=}"
     }
   }
 }

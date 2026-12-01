@@ -226,6 +226,208 @@ executor_catalog:
       description_long: "Scans Azure Blob Storage containers to discover content files. Supports filtering by prefix, file extensions, depth, size, and dates. Perfect for batch processing pipelines."
 
   ########################################################
+  # Azure Service Bus Input Executor
+  - id: azure_service_bus_input
+    name: "Azure Service Bus Input"
+    description: "Receives messages from an Azure Service Bus queue or topic subscription and starts a pipeline execution for each batch. Messages are completed only after the processing task is queued, abandoned when the hand-off fails, and dead-lettered when they cannot be mapped. Optionally maps a blob reference in the message body so an Azure Blob Content Retriever executor can fetch the payload."
+    module_path: contentflow.executors.azure_service_bus_input
+    class_name: AzureServiceBusInputExecutor
+    tags: [input, messaging, azure, service-bus, queue, topic, source]
+    category: "input"
+    version: "1.0"
+
+    # Settings schema for validation and UI generation
+    settings_schema:
+      # common settings
+      enabled:
+        type: boolean
+        title: "Enabled"
+        description: "Enable or disable this executor"
+        required: false
+        default: true
+        ui_component: "checkbox"
+
+      condition:
+        type: string
+        title: "Condition"
+        description: "Condition to evaluate for each content item to determine if it should be processed"
+        placeholder: "Enter condition - example: service_bus['subject'] == \"invoice\""
+        required: false
+        default: null
+        ui_component: "textarea"
+
+      fail_pipeline_on_error:
+        type: boolean
+        title: "Fail Pipeline On Error"
+        description: "Fail the entire pipeline if this executor fails"
+        required: false
+        default: true
+        ui_component: "checkbox"
+
+      debug_mode:
+        type: boolean
+        title: "Debug Mode"
+        description: "Enable debug mode for detailed logging"
+        required: false
+        default: false
+        ui_component: "checkbox"
+
+      # executor-specific settings
+      fully_qualified_namespace:
+        type: string
+        title: "Service Bus Namespace"
+        description: "Namespace name, host name or endpoint (for example 'contoso' or 'contoso.servicebus.windows.net'). Supports ${ENV_VAR}. Required unless the credential type is connection_string."
+        placeholder: "${SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE}"
+        required: false
+        default: null
+        ui_component: "input"
+
+      credential_type:
+        type: string
+        title: "Credential Type"
+        description: "Credential used to connect. default_azure_credential uses the ContentFlow managed identity."
+        required: false
+        default: "default_azure_credential"
+        options: ["default_azure_credential", "connection_string"]
+        ui_component: "select"
+
+      connection_string:
+        type: string
+        title: "Connection String"
+        description: "Service Bus connection string (credential type connection_string only). Prefer ${ENV_VAR}; managed identity is recommended."
+        required: false
+        default: null
+        ui_component: "password"
+
+      transport_type:
+        type: string
+        title: "Transport Type"
+        description: "AMQP over TCP (port 5671) or AMQP over WebSockets (port 443)"
+        required: false
+        default: "amqp"
+        options: ["amqp", "amqp_over_websocket"]
+        ui_component: "select"
+
+      queue_name:
+        type: string
+        title: "Queue Name"
+        description: "Queue to receive from. Use either a queue or a topic with a subscription. Supports ${ENV_VAR}."
+        placeholder: "${SERVICE_BUS_INPUT_QUEUE_NAME}"
+        required: false
+        default: null
+        ui_component: "input"
+
+      topic_name:
+        type: string
+        title: "Topic Name"
+        description: "Topic to receive from (requires a subscription name)"
+        required: false
+        default: null
+        ui_component: "input"
+
+      subscription_name:
+        type: string
+        title: "Subscription Name"
+        description: "Topic subscription to receive from (requires a topic name)"
+        required: false
+        default: null
+        ui_component: "input"
+
+      batch_size:
+        type: integer
+        title: "Batch Size"
+        description: "Messages per batch. Each batch becomes one processing task; the default of 1 isolates each message."
+        required: false
+        default: 1
+        min: 1
+        max: 100
+        ui_component: "number"
+
+      max_results:
+        type: integer
+        title: "Max Messages Per Crawl"
+        description: "Maximum number of messages received per polling cycle (0 = unlimited)"
+        required: false
+        default: 100
+        min: 0
+        ui_component: "number"
+
+      max_wait_time_seconds:
+        type: integer
+        title: "Max Wait Time (seconds)"
+        description: "Seconds to wait for messages on each receive before the source is considered empty"
+        required: false
+        default: 5
+        min: 1
+        max: 60
+        ui_component: "number"
+
+      polling_interval_seconds:
+        type: integer
+        title: "Polling Interval (seconds)"
+        description: "Seconds between polling cycles"
+        required: false
+        default: 10
+        min: 1
+        max: 86400
+        ui_component: "number"
+
+      parse_json_body:
+        type: boolean
+        title: "Parse JSON Body"
+        description: "Parse the message body as JSON when possible; otherwise keep it as text"
+        required: false
+        default: true
+        ui_component: "checkbox"
+
+      require_json_body:
+        type: boolean
+        title: "Require JSON Body"
+        description: "Dead-letter messages whose body is not valid JSON"
+        required: false
+        default: false
+        ui_component: "checkbox"
+
+      body_field:
+        type: string
+        title: "Body Field"
+        description: "Content data field that holds the message body"
+        required: false
+        default: "body"
+        ui_component: "input"
+
+      blob_reference_field:
+        type: string
+        title: "Blob Reference Field"
+        description: "Dot path in the JSON body of a blob URL or an object with container and path (and optional account). Maps to the content identifier (source type azure_blob, source name = storage account) so a blob content retriever can fetch the payload. Requires the allowed storage account. Messages without a valid reference are dead-lettered."
+        placeholder: "payload.blob"
+        required: false
+        default: null
+        ui_component: "input"
+
+      allowed_blob_storage_account:
+        type: string
+        title: "Allowed Blob Storage Account"
+        description: "Storage account name that blob references must name (a reference to another account is dead-lettered). Required when a blob reference field is set; also used when the reference has no account."
+        required: false
+        default: null
+        ui_component: "input"
+
+      dead_letter_invalid_messages:
+        type: boolean
+        title: "Dead-Letter Invalid Messages"
+        description: "Dead-letter messages that cannot be mapped (otherwise they are abandoned and redelivered)"
+        required: false
+        default: true
+        ui_component: "checkbox"
+
+    # UI metadata
+    ui_metadata:
+      icon: "download"
+      description_short: "Trigger pipelines from Service Bus"
+      description_long: "Receives messages from an Azure Service Bus queue or topic subscription in peek-lock mode and starts a pipeline execution for each batch. Messages are settled safely: completed after the task is queued, abandoned on failure, and dead-lettered when invalid. Supports managed identity authentication and claim-check payloads stored in Blob Storage."
+
+  ########################################################
   # Azure Blob Content Retriever
   - id: azure_blob_content_retriever
     name: "Azure Blob Content Retriever"
@@ -4539,6 +4741,222 @@ executor_catalog:
       icon: "cloud-upload"
       description_short: "Write to Blob Storage"
       description_long: "Writes content entries as JSON files to Azure Blob Storage with support for path templating, metadata preservation, compression, and batch processing for enterprise data archival and backup scenarios."
+
+  ########################################################
+  # Azure Service Bus Output Executor
+  - id: azure_service_bus_output
+    name: "Azure Service Bus Output"
+    description: "Sends one message per content item to an Azure Service Bus queue or topic, as plain JSON or a CloudEvents envelope, with a deterministic message ID and optional subject, correlation ID, application properties and time to live."
+    module_path: contentflow.executors.azure_service_bus_output_executor
+    class_name: AzureServiceBusOutputExecutor
+    tags: [output, messaging, azure, service-bus, queue, topic, cloudevents]
+    category: "output"
+    version: "1.0"
+
+    # Settings schema
+    settings_schema:
+      # common settings
+      enabled:
+        type: boolean
+        title: "Enabled"
+        description: "Enable or disable this executor"
+        required: false
+        default: true
+        ui_component: "checkbox"
+
+      condition:
+        type: string
+        title: "Condition"
+        description: "Condition to evaluate for each content item to determine if it should be processed"
+        required: false
+        default: null
+        ui_component: "textarea"
+
+      fail_pipeline_on_error:
+        type: boolean
+        title: "Fail Pipeline On Error"
+        description: "Fail the entire pipeline if sending a message fails"
+        required: false
+        default: true
+        ui_component: "checkbox"
+
+      debug_mode:
+        type: boolean
+        title: "Debug Mode"
+        description: "Enable debug mode for detailed logging"
+        required: false
+        default: false
+        ui_component: "checkbox"
+
+      # executor-specific settings
+      fully_qualified_namespace:
+        type: string
+        title: "Service Bus Namespace"
+        description: "Namespace name, host name or endpoint (for example 'contoso' or 'contoso.servicebus.windows.net'). Supports ${ENV_VAR}. Required unless the credential type is connection_string."
+        placeholder: "${SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE}"
+        required: false
+        default: null
+        ui_component: "input"
+
+      credential_type:
+        type: string
+        title: "Credential Type"
+        description: "Credential used to connect. default_azure_credential uses the ContentFlow managed identity."
+        required: false
+        default: "default_azure_credential"
+        options: ["default_azure_credential", "connection_string"]
+        ui_component: "select"
+
+      connection_string:
+        type: string
+        title: "Connection String"
+        description: "Service Bus connection string (credential type connection_string only). Prefer ${ENV_VAR}; managed identity is recommended."
+        required: false
+        default: null
+        ui_component: "password"
+
+      transport_type:
+        type: string
+        title: "Transport Type"
+        description: "AMQP over TCP (port 5671) or AMQP over WebSockets (port 443)"
+        required: false
+        default: "amqp"
+        options: ["amqp", "amqp_over_websocket"]
+        ui_component: "select"
+
+      entity_name:
+        type: string
+        title: "Queue or Topic Name"
+        description: "Queue or topic to send to. Supports ${ENV_VAR}."
+        placeholder: "${SERVICE_BUS_OUTPUT_QUEUE_NAME}"
+        required: true
+        default: null
+        ui_component: "input"
+
+      message_format:
+        type: string
+        title: "Message Format"
+        description: "json sends the content as the message body; cloudevents wraps it in a structured CloudEvents 1.0 envelope"
+        required: false
+        default: "json"
+        options: ["json", "cloudevents"]
+        ui_component: "select"
+
+      content_field:
+        type: string
+        title: "Content Field"
+        description: "Dot path in the content data of the value to send (empty = the entire Content item)"
+        required: false
+        default: null
+        ui_component: "input"
+
+      message_id_template:
+        type: string
+        title: "Message ID Template"
+        description: "Message ID pattern, deterministic per item (supports {id.unique_id}, {id.canonical_id}, {executor_id} and content {field} paths)"
+        required: false
+        default: "{id.unique_id}-{executor_id}"
+        ui_component: "input"
+
+      subject_template:
+        type: string
+        title: "Subject Template"
+        description: "Message subject pattern (same placeholders as the message ID template)"
+        required: false
+        default: null
+        ui_component: "input"
+
+      correlation_id_field:
+        type: string
+        title: "Correlation ID Field"
+        description: "Dot path in the content data (then summary data) of the correlation ID"
+        required: false
+        default: null
+        ui_component: "input"
+
+      session_id_template:
+        type: string
+        title: "Session ID Template"
+        description: "Session ID pattern. Only for queues or topics with sessions enabled."
+        required: false
+        default: null
+        ui_component: "input"
+
+      application_properties:
+        type: object
+        title: "Application Properties"
+        description: "Static application properties added to every message"
+        required: false
+        default: null
+        ui_component: "json"
+
+      application_property_fields:
+        type: string
+        title: "Application Property Fields"
+        description: "Content fields to add as application properties, comma separated dot paths (dots become underscores in the property name)"
+        required: false
+        default: null
+        ui_component: "input"
+
+      time_to_live_seconds:
+        type: integer
+        title: "Time To Live (seconds)"
+        description: "Message time to live (empty = the entity default)"
+        required: false
+        default: null
+        min: 1
+        ui_component: "number"
+
+      cloudevent_type:
+        type: string
+        title: "CloudEvents Type"
+        description: "CloudEvents 'type' attribute (message format cloudevents)"
+        required: false
+        default: "contentflow.content.processed"
+        ui_component: "input"
+
+      cloudevent_source:
+        type: string
+        title: "CloudEvents Source"
+        description: "CloudEvents 'source' attribute pattern (message format cloudevents)"
+        required: false
+        default: "/contentflow/{executor_id}"
+        ui_component: "input"
+
+      max_concurrent:
+        type: integer
+        title: "Max Concurrent Parallel Executions"
+        description: "Maximum number of concurrent executions"
+        required: false
+        default: 3
+        min: 1
+        max: 10
+        increment: 1
+        ui_component: "number"
+
+      timeout_secs:
+        type: integer
+        title: "Timeout Seconds"
+        description: "Timeout per executor execution in seconds"
+        required: false
+        default: 60
+        min: 1
+        max: 300
+        ui_component: "number"
+
+      continue_on_error:
+        type: boolean
+        title: "Continue on Error"
+        description: "Continue processing if an executor execution fails"
+        required: false
+        default: true
+        ui_component: "checkbox"
+
+    # UI metadata
+    ui_metadata:
+      icon: "cloud-upload"
+      description_short: "Publish to Service Bus"
+      description_long: "Sends each processed content item to an Azure Service Bus queue or topic as JSON or a CloudEvents message, with a deterministic message ID, optional subject, correlation ID, application properties and time to live, using managed identity authentication."
 
   ########################################################
   # Fan-In Aggregator Executor

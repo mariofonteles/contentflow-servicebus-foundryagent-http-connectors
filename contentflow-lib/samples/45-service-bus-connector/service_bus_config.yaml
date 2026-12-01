@@ -1,0 +1,58 @@
+# Azure Service Bus Connector Configuration
+#
+# Receives messages from a Service Bus queue, passes them through a processing
+# step, and publishes the result to another queue as a CloudEvents message.
+#
+# Namespace and queue names come from environment variables, which are set on the
+# ContentFlow API and worker when the Service Bus connector is deployed
+# (ENABLE_SERVICE_BUS=true) or in samples/.env for local runs.
+
+pipelines:
+  - name: service_bus_roundtrip
+    description: "Service Bus input -> processing -> Service Bus output"
+    executors:
+      # Receives messages. In a vault, the worker completes each message after the
+      # processing task is queued. When the pipeline runs in-process (as in this
+      # sample) messages are only peeked and never settled. Delivery is at-least-once:
+      # downstream consumers should be idempotent by message ID.
+      - id: receive
+        type: azure_service_bus_input
+        settings:
+          fully_qualified_namespace: "${SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE}"
+          credential_type: "default_azure_credential"
+          queue_name: "${SERVICE_BUS_INPUT_QUEUE_NAME}"
+          batch_size: 10                # use 1 in a vault to isolate each message in its own execution
+          max_results: 100
+          max_wait_time_seconds: 5
+          polling_interval_seconds: 10   # read by the worker from the saved pipeline; absent = worker default (60 s if set in App Configuration, else 300 s)
+          parse_json_body: true
+          require_json_body: true       # dead-letter messages that are not JSON
+          body_field: "body"
+          # Claim check: allowed_blob_storage_account is required when blob_reference_field is set.
+          # The identifier then points to the blob so azure_blob_content_retriever can fetch it.
+          # blob_reference_field: "document.blob"
+          # allowed_blob_storage_account: "${AZURE_STORAGE_ACCOUNT_NAME}"
+
+      # Placeholder for real processing (extraction, AI analysis, and so on)
+      - id: process
+        type: pass_through
+
+      # Publishes one message per content item
+      - id: publish
+        type: azure_service_bus_output
+        settings:
+          fully_qualified_namespace: "${SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE}"
+          credential_type: "default_azure_credential"
+          entity_name: "${SERVICE_BUS_OUTPUT_QUEUE_NAME}"
+          message_format: "cloudevents"
+          content_field: "body"         # send the message body instead of the whole content item
+          message_id_template: "{id.unique_id}-{executor_id}"
+          subject_template: "{service_bus.subject}"
+          correlation_id_field: "service_bus.correlation_id"
+          application_properties:
+            produced_by: "contentflow-sample"
+          cloudevent_type: "contentflow.content.processed"
+          cloudevent_source: "/contentflow/{executor_id}"
+          time_to_live_seconds: 3600
+
+    execution_sequence: [receive, process, publish]
