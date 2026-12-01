@@ -1,0 +1,362 @@
+# Event triage pipeline (sample)
+#
+# Pattern: Service Bus event -> classifier agent -> conditional evidence branches
+# (one baseline branch that always runs, three branches gated by the category) -> join -> one
+# evidence block -> assessment agent -> deterministic confidence guard -> Service Bus result.
+#
+# Routing is written once, on the connection that leaves the classifier (the "classify" edge
+# below): a conditional_parallel edge whose targets carry a "condition" each, and every item goes
+# to every target whose condition it meets. The baseline target has no condition, so it receives
+# every item. Steps inside a branch have no condition of their own: they only see routed items.
+# A branch that gets no item receives an empty "not routed" batch that its steps pass on without
+# processing; the join ignores those batches, so it still fires and merges only the routed items.
+# The designer shows each condition as a label on its connection (double-click a connection to
+# edit it). See README.md.
+#
+# Every address and identifier comes from an environment variable. The http_request step only
+# resolves a setting that is a WHOLE ${ENV_VAR}; a placeholder inside a longer string is rejected,
+# which is why the Log Analytics address is one variable (LOG_ANALYTICS_QUERY_URL).
+#
+# Graph and Log Analytics queries are built in template_renderer helper steps, because
+# http_request sends a mapped field as it is. Quotes and backslashes of event values are
+# escaped in the templates. The queries are illustrative: adapt tables, fields, and windows.
+#
+# Publish with infra/scripts/publish_pipeline.py (see README.md).
+
+pipeline:
+  name: event_triage
+  description: Security event triage with conditional evidence collection and a two-agent decision.
+
+  executors:
+    # ---------------------------------------------------------------- intake
+    - id: receive
+      type: azure_service_bus_input
+      settings:
+        fully_qualified_namespace: "${SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE}"
+        credential_type: "default_azure_credential"
+        queue_name: "${SERVICE_BUS_INPUT_QUEUE_NAME}"
+        batch_size: 1                  # one message per execution
+        max_results: 100
+        max_wait_time_seconds: 5
+        polling_interval_seconds: 10
+        parse_json_body: true
+        require_json_body: true        # dead-letter messages that are not JSON
+        body_field: "event"            # the message body becomes data.event
+        # Content checks: a message that fails them is dead-lettered (ContentValidationFailed)
+        # and never starts an execution. The dead-letter description lists locations, not values.
+        required_fields: ["id", "title", "description"]
+        json_schema:
+          type: object
+          required: [id, title, description, severity]
+          properties:
+            id: {type: string, minLength: 1, maxLength: 128}
+            last_modified: {type: string, minLength: 1, maxLength: 40}
+            title: {type: string, minLength: 1, maxLength: 300}
+            description: {type: string, minLength: 1, maxLength: 8000}
+            severity: {type: string, enum: [informational, low, medium, high]}
+            user: {type: string, maxLength: 320}
+            hostname: {type: string, maxLength: 255}
+            ips:
+              type: array
+              maxItems: 20
+              items: {type: string, maxLength: 45}
+          additionalProperties: true
+
+    # ---------------------------------------------------------------- classifier
+    # A classifier failure must not stop the triage: the failure is recorded in triage_run, data.triage
+    # stays absent, every routing condition is false, and only the baseline branch runs.
+    - id: classify
+      type: foundry_agent
+      settings:
+        project_endpoint: "${FOUNDRY_PROJECT_ENDPOINT}"
+        agent_name: "event-classifier"
+        agent_version: "1"            # pin the version printed by publish_foundry_agents.py
+        prompt: "Classify the event in the data blocks."
+        input_fields:
+          title: event.title
+          description: event.description
+        output_schema:
+          type: object
+          properties:
+            category:
+              type: string
+              enum: [identity, mailbox, endpoint, other]
+            rationale:
+              type: string
+              maxLength: 400
+          required: [category, rationale]
+          additionalProperties: false
+        output_field: triage
+        metadata_field: triage_run
+        max_output_retries: 1
+        timeout_seconds: 60
+        max_retries: 2
+        timeout_secs: 180
+        continue_on_error: true
+        fail_pipeline_on_error: false
+
+    # ---------------------------------------------------------------- baseline branch
+    # No condition on its connection: every event gets at least the baseline evidence.
+    - id: baseline_build_query
+      type: template_renderer
+      settings:
+        output_format: text
+        output_field: baseline_query
+        template: |-
+          {%- set title = event.title | replace('\\', '\\\\') | replace('"', '\\"') | replace('\n', ' ') | replace('\r', ' ') -%}
+          union isfuzzy=true (datatable(TimeGenerated:datetime, IncidentNumber:int, Title:string, Status:string, Classification:string, ClassificationReason:string, ClosedTime:datetime)[]), SecurityIncident
+          | where Status == "Closed" and Title == "{{ title }}" and ClosedTime > ago(90d)
+          | summarize arg_max(TimeGenerated, Classification, ClassificationReason, ClosedTime) by IncidentNumber
+          | project IncidentNumber, Classification, ClassificationReason, ClosedTime
+          | order by ClosedTime desc
+          | take 10
+
+    - id: baseline_lookup
+      type: http_request
+      settings:
+        method: POST
+        url: "${LOG_ANALYTICS_QUERY_URL}"     # https://api.loganalytics.azure.com/v1/workspaces/<workspace-id>/query
+        token_scope: "https://api.loganalytics.io/.default"
+        body_mapping:
+          query: baseline_query
+        body_static:
+          timespan: "P90D"
+        output_field: baseline_result
+        timeout_seconds: 30
+        max_retries: 2
+
+    # ---------------------------------------------------------------- identity branch
+    # Receives identity and mailbox events that name a user (condition on the classify edge).
+    - id: identity_build_filter
+      type: template_renderer
+      settings:
+        output_format: text
+        output_field: identity_filter
+        template: |-
+          userPrincipalName eq '{{ event.user | replace("'", "''") }}'
+
+    - id: identity_user_lookup
+      type: http_request
+      settings:
+        method: GET
+        url: "https://graph.microsoft.com/v1.0/users?$select=displayName,jobTitle,department,accountEnabled,userType,createdDateTime"
+        token_scope: "https://graph.microsoft.com/.default"
+        query_mapping:
+          "$filter": identity_filter
+        response_path: value
+        output_field: identity_user_result
+        timeout_seconds: 30
+        max_retries: 2
+
+    - id: identity_signin_lookup
+      type: http_request
+      settings:
+        method: GET
+        url: "https://graph.microsoft.com/v1.0/auditLogs/signIns?$top=10&$select=createdDateTime,appDisplayName,ipAddress,clientAppUsed,status,location,riskLevelDuringSignIn"
+        token_scope: "https://graph.microsoft.com/.default"
+        query_mapping:
+          "$filter": identity_filter
+        response_path: value
+        output_field: identity_signin_result
+        timeout_seconds: 30
+        max_retries: 2
+
+    # ---------------------------------------------------------------- mailbox branch
+    # Receives mailbox events that name a user (condition on the classify edge).
+    - id: mailbox_build_query
+      type: template_renderer
+      settings:
+        output_format: text
+        output_field: mailbox_query
+        template: |-
+          {%- set user = event.user | replace('\\', '\\\\') | replace('"', '\\"') | replace('\n', ' ') | replace('\r', ' ') -%}
+          union isfuzzy=true (datatable(TimeGenerated:datetime, OfficeWorkload:string, UserId:string, Operation:string, ClientIP:string)[]), OfficeActivity
+          | where OfficeWorkload == "Exchange" and UserId =~ "{{ user }}" and TimeGenerated > ago(7d)
+          | project TimeGenerated, Operation, ClientIP
+          | order by TimeGenerated desc
+          | take 20
+
+    - id: mailbox_lookup
+      type: http_request
+      settings:
+        method: POST
+        url: "${LOG_ANALYTICS_QUERY_URL}"
+        token_scope: "https://api.loganalytics.io/.default"
+        body_mapping:
+          query: mailbox_query
+        body_static:
+          timespan: "P7D"
+        output_field: mailbox_result
+        timeout_seconds: 30
+        max_retries: 2
+
+    # ---------------------------------------------------------------- endpoint branch
+    # Receives endpoint events that name a host (condition on the classify edge).
+    - id: endpoint_build_query
+      type: template_renderer
+      settings:
+        output_format: text
+        output_field: endpoint_query
+        template: |-
+          {%- set host = event.hostname | replace('\\', '\\\\') | replace('"', '\\"') | replace('\n', ' ') | replace('\r', ' ') -%}
+          union isfuzzy=true (datatable(TimeGenerated:datetime, DeviceName:string, FileName:string, ProcessCommandLine:string, AccountName:string)[]), DeviceProcessEvents
+          | where DeviceName =~ "{{ host }}" and TimeGenerated > ago(1d)
+          | project TimeGenerated, FileName, ProcessCommandLine, AccountName
+          | order by TimeGenerated desc
+          | take 20
+
+    - id: endpoint_lookup
+      type: http_request
+      settings:
+        method: POST
+        url: "${LOG_ANALYTICS_QUERY_URL}"
+        token_scope: "https://api.loganalytics.io/.default"
+        body_mapping:
+          query: endpoint_query
+        body_static:
+          timespan: "P1D"
+        output_field: endpoint_result
+        timeout_seconds: 30
+        max_retries: 2
+
+    # ---------------------------------------------------------------- join
+    # Merges the branch copies by content id. Each branch writes its own top-level fields, so the
+    # merge keeps all of them. The join waits for the end of every branch (a branch that got no
+    # item passes a not-routed batch on, so it still arrives); it merges the routed items and
+    # ignores the not-routed batches.
+    - id: join
+      type: fan_in_aggregator
+
+    # One evidence block. A section that was not collected is marked not_needed; one that was
+    # tried and failed is marked unavailable. A missing category counts as unknown.
+    - id: build_evidence
+      type: template_renderer
+      settings:
+        output_format: text
+        output_field: evidence_block
+        template: |-
+          {%- set category = triage.category if (triage is defined and triage.category is defined) else 'unknown' -%}
+          {%- macro section(label, result) -%}
+          == {{ label }} ==
+          {% if result is not defined -%}
+          not_needed
+          {%- elif result.status == 'succeeded' -%}
+          {{ result.body | tojson | truncate(3000, true, ' ...[truncated]') }}
+          {%- else -%}
+          unavailable ({{ result.error }})
+          {%- endif %}
+          {% endmacro -%}
+          category: {{ category }}
+          {{ section('baseline_similar_closed_events', baseline_result) }}
+          {{ section('identity_user_profile', identity_user_result) }}
+          {{ section('identity_recent_signins', identity_signin_result) }}
+          {{ section('mailbox_audit', mailbox_result) }}
+          {{ section('endpoint_process_events', endpoint_result) }}
+
+    # ---------------------------------------------------------------- assessment
+    - id: assess
+      type: foundry_agent
+      settings:
+        project_endpoint: "${FOUNDRY_PROJECT_ENDPOINT}"
+        agent_name: "event-assessment"
+        agent_version: "1"            # pin the version printed by publish_foundry_agents.py
+        prompt: "Assess the event using the evidence in the data blocks."
+        input_fields:
+          event: event
+          evidence: evidence_block
+        output_schema:
+          type: object
+          properties:
+            decision:
+              type: string
+              enum: [ESCALATE, CLOSE]
+            confidence:
+              type: string
+              enum: [High, Medium, Low]
+            rationale:
+              type: string
+              maxLength: 1200
+            missing_evidence:
+              type: array
+              maxItems: 10
+              items:
+                type: string
+                maxLength: 200
+          required: [decision, confidence, rationale, missing_evidence]
+          additionalProperties: false
+        output_field: assessment
+        metadata_field: assessment_run
+        max_output_retries: 1
+        timeout_seconds: 90
+        max_retries: 2
+        timeout_secs: 240
+        # A failed assessment fails the run: no result message is sent. The Service Bus message is NOT redelivered:
+        # the source worker completes it as soon as it queues the processing task, and the
+        # processing worker treats a run that ends "failed" as done and deletes the task (no retry).
+        # Alert on failed executions, or set continue_on_error: true and add steps that publish an
+        # "assessment unavailable" result (see README.md, design notes).
+        continue_on_error: false
+
+    # Deterministic guard (code, not a model): never High confidence when evidence is missing.
+    - id: confidence_guard
+      type: template_renderer
+      settings:
+        output_format: text
+        output_field: assessment.confidence
+        template: "{% if assessment.missing_evidence and assessment.confidence == 'High' %}Medium{% else %}{{ assessment.confidence }}{% endif %}"
+
+    # ---------------------------------------------------------------- result
+    - id: publish
+      type: azure_service_bus_output
+      settings:
+        fully_qualified_namespace: "${SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE}"
+        credential_type: "default_azure_credential"
+        entity_name: "${SERVICE_BUS_OUTPUT_QUEUE_NAME}"
+        message_format: "json"
+        content_field: "assessment"                          # send the assessment only
+        correlation_id_field: "event.id"                     # the event id correlates result and event
+        # The result message ID is the input message ID (the item's id.unique_id): a repeated run of the
+        # same message produces the same ID, which the output queue's duplicate detection discards, and
+        # it always fits the Service Bus limit of 128 characters. The event id is the correlation id.
+        message_id_template: "{id.unique_id}"
+        subject_template: "{assessment.decision}"
+        application_property_fields: "event.id,event.severity"
+        application_properties:
+          produced_by: "contentflow-event-triage"
+        time_to_live_seconds: 86400
+
+  edges:
+    - {from: receive, to: classify}
+
+    # Routing: ONE conditional edge from the classifier. type: conditional_parallel sends each item
+    # to every target whose condition it meets; a target without a condition (the baseline)
+    # receives every item. A missing field (no data.triage when the classifier failed) makes a
+    # condition false, so an unclassified event reaches the baseline branch only. Each condition
+    # is written once here, not on the steps of its branch.
+    - from: classify
+      to:
+        - target: baseline_build_query
+        - target: identity_build_filter
+          condition: "data.triage.category in ['identity', 'mailbox'] and data.event.user is_not_empty"
+        - target: mailbox_build_query
+          condition: "data.triage.category == 'mailbox' and data.event.user is_not_empty"
+        - target: endpoint_build_query
+          condition: "data.triage.category == 'endpoint' and data.event.hostname is_not_empty"
+      type: conditional_parallel
+
+    - {from: baseline_build_query, to: baseline_lookup}
+    - {from: identity_build_filter, to: identity_user_lookup}
+    - {from: identity_user_lookup, to: identity_signin_lookup}
+    - {from: mailbox_build_query, to: mailbox_lookup}
+    - {from: endpoint_build_query, to: endpoint_lookup}
+
+    # Join: wait for the end of every branch (routed or not), then continue with one merged item.
+    - from: [baseline_lookup, identity_signin_lookup, mailbox_lookup, endpoint_lookup]
+      to: join
+      type: join
+      wait_strategy: all
+
+    - {from: join, to: build_evidence}
+    - {from: build_evidence, to: assess}
+    - {from: assess, to: confidence_guard}
+    - {from: confidence_guard, to: publish}
