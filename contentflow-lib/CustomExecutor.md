@@ -489,6 +489,42 @@ async def process_content_item(self, content: Content) -> Content:
                 raise
 ```
 
+**Rule: no silent error swallowing**
+
+With both `fail_pipeline_on_error` and `continue_on_error` set to `false`, the base classes catch the error, log it and pass the item on unprocessed: the run reports success and nothing downstream knows the step failed. New executors therefore:
+
+- default `fail_pipeline_on_error` to `true` (re-read it after `super().__init__()`, because `BaseExecutor` defaults it to `false` and `ParallelExecutor` defaults `continue_on_error` to `true`);
+- reject `fail_pipeline_on_error: false` together with `continue_on_error: false` when the executor is created, with a message that names both settings;
+- with `continue_on_error: true`, write an explicit failure result into the item (for example a `status` of `failed` and a short reason) so downstream conditions can see it.
+
+```python
+def __init__(self, id: str, settings: Optional[Dict[str, Any]] = None, **kwargs):
+    super().__init__(id=id, settings=settings, **kwargs)
+    self.fail_pipeline_on_error = bool(self.get_setting("fail_pipeline_on_error", default=True))
+    self.continue_on_error = bool(self.get_setting("continue_on_error", default=False))
+    if not self.fail_pipeline_on_error and not self.continue_on_error:
+        raise ValueError(
+            f"{self.id}: fail_pipeline_on_error and continue_on_error can't both be false "
+            "(errors would be swallowed)"
+        )
+```
+
+**Rule: cleaned-up errors carry no original exception**
+
+When an executor replaces an error with a sanitized message so that content, payload, or credential values stay out of logs and results, the original exception must not travel with it. `raise NewError(...) from None` inside an `except` block hides the original from printed tracebacks, but it is still attached as `__context__` and readable by any handler or exporter. Capture what you need inside the `except` block and raise after it:
+
+```python
+failure = None
+try:
+    result = await self._call_service(content)
+except Exception as e:  # never put str(e) in the message: it can contain data
+    failure = f"service call failed ({type(e).__name__})"
+if failure is not None:
+    raise MyExecutorError(failure)  # raised outside the except block: no __context__, no __cause__
+```
+
+Unit tests assert `err.__context__ is None and err.__cause__ is None` for every sanitized error path.
+
 ### Logging Best Practices
 
 ```python
