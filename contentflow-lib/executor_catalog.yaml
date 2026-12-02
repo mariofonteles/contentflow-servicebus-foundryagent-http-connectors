@@ -440,7 +440,7 @@ executor_catalog:
 
     # UI metadata
     ui_metadata:
-      icon: "download"
+      icon: "service-bus-input"
       description_short: "Trigger pipelines from Service Bus"
       description_long: "Receives messages from an Azure Service Bus queue or topic subscription in peek-lock mode and starts a pipeline execution for each batch. Messages are settled safely: completed after the task is queued, abandoned on failure, and dead-lettered when invalid. Supports managed identity authentication and claim-check payloads stored in Blob Storage."
 
@@ -2599,7 +2599,7 @@ executor_catalog:
 
     # UI metadata
     ui_metadata:
-      icon: "brain"
+      icon: "foundry-agent"
       description_short: "Invoke a Foundry prompt agent"
       description_long: "Invokes a prompt agent defined and versioned in a Microsoft Foundry project, by name and version, once per content item. The selected content fields are sent as delimited JSON data blocks (treated as data, not instructions) and the JSON output is validated against an optional schema before it is stored with run metadata. Pin an agent version for reproducible behavior. Requests that ask for approval or consent, or for client-side tool calls, fail the item; nothing is ever approved. Prompt, data, and output are never logged by this step. Do not enable AZURE_AI_PROJECTS_CONSOLE_LOGGING, DEBUG logging of the openai logger, or OPENAI_LOG=debug in production: they print request and response bodies."
 
@@ -5175,7 +5175,7 @@ executor_catalog:
 
     # UI metadata
     ui_metadata:
-      icon: "cloud-upload"
+      icon: "service-bus-output"
       description_short: "Publish to Service Bus"
       description_long: "Sends each processed content item to an Azure Service Bus queue or topic as JSON or a CloudEvents message, with a deterministic message ID, optional subject, correlation ID, application properties and time to live, using managed identity authentication."
 
@@ -7259,7 +7259,7 @@ executor_catalog:
         ui_component: "number"
 
     ui_metadata:
-      icon: "globe"
+      icon: "http-request"
       description_short: "Call an HTTP endpoint per item (Logic Apps, Azure REST APIs)"
       description_long: "Calls one configured HTTP endpoint for every content item, for example an Azure Logic App with a Request trigger or an Azure REST API, and stores {status, http_status, body, error, elapsed_ms} in the item. Authenticates with a Microsoft Entra token of the ContentFlow identity (no secrets in the pipeline), builds the JSON body and query from item fields, follows asynchronous 202 + Location operations only on allowed hosts, and retries throttling and server errors. Use a whole ${ENV_VAR} for the address and for secret header values. For Logic Apps called with a token, use the trigger address without its shared access signature. Retried POST requests are sent again, so add an idempotency key to the body when needed."
 
@@ -7505,6 +7505,6 @@ executor_catalog:
         ui_component: "number"
 
     ui_metadata:
-      icon: "globe"
+      icon: "http-output"
       description_short: "Deliver each item to an HTTP endpoint (Logic App, webhook); fails the run on error"
       description_long: "Delivery step for the end of a pipeline: calls one configured HTTP endpoint for every content item, for example a Logic App with a Request trigger that sends a notification or starts an action, and stores {status, http_status, body, error, elapsed_ms} in the item. Same executor and settings as HTTP Request; by default a failed call fails the pipeline run, so a lost delivery is never reported as success. Authenticates with a Microsoft Entra token of the ContentFlow identity, follows asynchronous 202 + Location operations only on allowed hosts, and retries throttling and server errors. Use a whole ${ENV_VAR} for the address. For Logic Apps called with a token, use the trigger address without its shared access signature. Retried POST requests are sent again, so add an idempotency key to the body when needed."

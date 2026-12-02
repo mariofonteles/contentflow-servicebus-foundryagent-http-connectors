@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import type { ExecutorCatalogDefinition } from "@/types/components";
 import { TableRow } from "@/components/ui/table";
+import { FoundryAgent, HttpOutput, HttpRequest, ServiceBusInput, ServiceBusOutput } from "@/components/icons/executorIcons";
 
 /**
  * Extended executor type that includes UI metadata
@@ -63,6 +64,11 @@ const executorUIIconMap: Record<string, React.ReactNode> = {
   "link": <Link className="w-5 h-5" />,
   "combine": <Combine className="w-5 h-5" />,
   "repeat": <Repeat className="w-5 h-5" />,
+  "service-bus-input": <ServiceBusInput className="w-5 h-5" />,
+  "service-bus-output": <ServiceBusOutput className="w-5 h-5" />,
+  "foundry-agent": <FoundryAgent className="w-5 h-5" />,
+  "http-request": <HttpRequest className="w-5 h-5" />,
+  "http-output": <HttpOutput className="w-5 h-5" />,
 };
 
 /**
