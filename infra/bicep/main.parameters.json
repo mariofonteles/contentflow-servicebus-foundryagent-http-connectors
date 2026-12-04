@@ -68,6 +68,12 @@
     "serviceBusOutputQueueName": {
       "value": "${SERVICE_BUS_OUTPUT_QUEUE=contentflow-output}"
     },
+    "serviceBusRequiresDuplicateDetection": {
+      "value": "${SERVICE_BUS_DUPLICATE_DETECTION=true}"
+    },
+    "serviceBusDuplicateDetectionWindow": {
+      "value": "${SERVICE_BUS_DUPLICATE_DETECTION_WINDOW=PT10M}"
+    },
     "existingServiceBusPrivateDnsZoneId": {
       "value": "${EXISTING_SERVICE_BUS_PRIVATE_DNS_ZONE_ID=}"
     }

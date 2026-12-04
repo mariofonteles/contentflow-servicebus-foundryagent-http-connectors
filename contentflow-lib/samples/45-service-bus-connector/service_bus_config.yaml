@@ -6,6 +6,11 @@
 # Namespace and queue names come from environment variables, which are set on the
 # ContentFlow API and worker when the Service Bus connector is deployed
 # (ENABLE_SERVICE_BUS=true) or in samples/.env for local runs.
+#
+# The deployed queues have duplicate detection on by default (SERVICE_BUS_DUPLICATE_DETECTION=false turns
+# it off). It only has effect when producers set MessageId to a business key. Queues that were created
+# without it need SERVICE_BUS_DUPLICATE_DETECTION=false, otherwise provisioning fails with error 40000
+# (see infra/README.md).
 
 pipelines:
   - name: service_bus_roundtrip
@@ -28,6 +33,12 @@ pipelines:
           parse_json_body: true
           require_json_body: true       # dead-letter messages that are not JSON
           body_field: "body"
+          # Content checks (optional): in a worker run, messages that do not meet the contract are
+          # dead-lettered with reason ContentValidationFailed and never start an execution. In an
+          # in-process run (peek, as in this sample) a failing message is skipped without being settled.
+          # The dead-letter description lists failing locations only, never values.
+          # required_fields: ["event", "data.title"]   # dot paths that must exist and be non-empty
+          # json_schema: "${SERVICE_BUS_MESSAGE_SCHEMA}"   # or an inline object; references must stay inside the schema
           # Claim check: allowed_blob_storage_account is required when blob_reference_field is set.
           # The identifier then points to the blob so azure_blob_content_retriever can fetch it.
           # blob_reference_field: "document.blob"
