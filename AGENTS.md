@@ -168,7 +168,7 @@ contentflow-lib/
 ├── README.md
 ├── contentflow/            # Main library package
 │   ├── __init__.py
-│   ├── connectors/         # Azure service connectors (Blob, Search, AI)
+│   ├── connectors/         # Azure service connectors (Blob, Search, AI, Service Bus)
 │   ├── executors/          # 40+ executor implementations
 │   ├── models/             # Content model and data structures
 │   ├── pipeline/           # Pipeline engine and orchestration
@@ -200,6 +200,7 @@ contentflow-lib/
     ├── 28-advanced-batch/
     ├── 32-parallel-processing/
     ├── 44-conditional-routing/
+    ├── 45-service-bus-connector/
     └── 99-assets/          # Sample documents and test data
 ```
 
@@ -207,11 +208,11 @@ contentflow-lib/
 
 #### Executors (40+ implementations)
 Categories include:
-- **Input**: Blob, file system, database readers
+- **Input**: Blob, Service Bus (`azure_service_bus_input`), file system, database readers
 - **Extraction**: PDF, Word, Excel, PowerPoint, image OCR
 - **AI Processing**: Embeddings, document intelligence, content analysis
 - **Transformation**: Chunking, splitting, field mapping, aggregation
-- **Output**: Blob writers, database writers, API integrations
+- **Output**: Blob writers, Service Bus publishers (`azure_service_bus_output`), database writers, API integrations
 - **Routing**: Conditional logic, parallel fan-out/fan-in
 - **Specialized**: Web scraping (Playwright), knowledge graphs
 
@@ -227,6 +228,7 @@ Categories include:
 - Azure AI Search connector
 - Azure Document Intelligence connector
 - Azure OpenAI connector
+- Azure Service Bus connector (queues and topic subscriptions in peek-lock mode, sender cache; Entra ID by default, optional connection string)
 
 ---
 
@@ -320,13 +322,16 @@ contentflow-worker/
 1. **Content Processing Workers** (Multiple processes)
    - Poll Azure Storage Queue for processing tasks
    - Execute pipeline on content items (skip input executors)
+   - Run each task once (the message stays invisible while it runs; completed executions are not run again)
    - Update execution status in Cosmos DB
    - Handle retries and error recovery
 
 2. **Input Source Workers** (Single process)
    - Query Cosmos DB for enabled pipelines
    - Execute input executors to discover content
+   - Claim idempotency keys for inputs that return them (`InputExecutor.idempotency_key`; Service Bus: message ID or `idempotency_key_fields`) in the `content_idempotency` container, so each key is processed once per pipeline
    - Create processing tasks for discovered items
+   - Report each hand-off to the input executor (`acknowledge_batch`) and end each crawl (`end_crawl`), so queue-based inputs such as Service Bus settle messages only after the task is queued
    - Queue tasks for content workers
 
 **Processing Flow:**
@@ -355,7 +360,10 @@ infra/
 │       ├── cosmos-db.bicep
 │       ├── storage.bicep
 │       ├── app-insights.bicep
+│       ├── service-bus.bicep      # Optional Service Bus connector (ENABLE_SERVICE_BUS)
 │       └── ...
+├── terraform/             # Standalone Terraform modules (azd deploys with Bicep)
+│   └── modules/service-bus/
 └── scripts/               # Deployment and management scripts
     ├── get-ailz-resources.sh      # Azure AI Landing Zone resource discovery
     ├── post-deploy-api.sh         # API post-deployment configuration
@@ -375,6 +383,7 @@ infra/
 - Azure Application Insights
 - Azure Container Registry
 - Azure Key Vault (optional)
+- Azure Service Bus (optional, `ENABLE_SERVICE_BUS`; Standard in basic mode, Premium with a private endpoint in AILZ mode)
 - Azure AI Services (Document Intelligence, OpenAI)
 
 **Deployment Process:**

@@ -83,7 +83,7 @@ Executors are reusable, configurable processors that operate on `Content` object
 
 | Category | Examples |
 |----------|----------|
-| **Input** | `azure_blob_input_discovery`, `local_file_reader`, `web_scraper` |
+| **Input** | `azure_blob_input_discovery`, `azure_service_bus_input`, `local_file_reader`, `web_scraper` |
 | **Extraction** | `pdf_extractor`, `azure_document_intelligence_extractor`, `word_extractor`, `excel_extractor` |
 | **Processing** | `recursive_text_chunker`, `entity_extraction_executor`, `sentiment_analysis_executor`, `field_mapper_executor` |
 | **AI/ML** | `azure_openai_embeddings_executor`, `azure_openai_agent_executor`, `content_classifier_executor` |
@@ -152,6 +152,7 @@ ContentFlow includes **40+ pre-built executors** organized in `executor_catalog.
 - `excel_extractor` - Extract spreadsheet data
 - `powerpoint_extractor` - PowerPoint slide extraction
 - `azure_blob_input_discovery` - List files from Blob Storage
+- `azure_service_bus_input` - Receive messages from a Service Bus queue or topic subscription (one execution per batch; messages settled after the hand-off)
 
 **AI & Analysis:**
 - `azure_openai_embeddings_executor` - Generate vector embeddings
@@ -177,6 +178,7 @@ ContentFlow includes **40+ pre-built executors** organized in `executor_catalog.
 
 **Storage & Output:**
 - `azure_blob_writer` - Write to Blob Storage
+- `azure_service_bus_output` - Publish one message per item to a Service Bus queue or topic
 - `ai_search_index_writer` - Write to Azure AI Search
 
 ---

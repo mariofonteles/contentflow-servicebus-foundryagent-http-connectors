@@ -492,6 +492,165 @@ az acr import --name $ACR_NAME \
 
 ---
 
+## Optional: Azure Service Bus connector
+
+ContentFlow can deploy an Azure Service Bus namespace so that external systems trigger pipelines with queue messages (`azure_service_bus_input`) and receive results as messages (`azure_service_bus_output`). The component is optional and works in both deployment modes. When it is disabled, nothing is deployed, no app setting is added, and the Service Bus outputs are empty (`SERVICE_BUS_ENABLED=false`).
+
+### What is deployed
+
+When enabled, the deployment creates:
+
+- A Service Bus namespace named `sb-<token>` (`<token>` is the same unique resource token used by the other resources), created with an Azure Verified Module. Local (shared key) authentication is disabled and the minimum TLS version is 1.2; access is Microsoft Entra ID only.
+- Two queues, `contentflow-input` and `contentflow-output` (names are configurable), with a 1-minute message lock, a maximum delivery count of 10, dead-lettering on message expiration, and [duplicate detection](#duplicate-detection-on-by-default) (on by default, 10-minute window).
+- Role assignments on the namespace: **Azure Service Bus Data Sender** and **Azure Service Bus Data Receiver** for the ContentFlow managed identity, and the same two roles for the principal that runs the deployment (when known), so you can send and receive test messages.
+- In `ailz-integrated` mode: a private endpoint `sb-<token>-pe` in the AI Landing Zone private endpoint subnet, registered in the existing `privatelink.servicebus.windows.net` private DNS zone.
+- Container Apps environment variables on the API and the worker (see [Pipeline settings](#pipeline-settings-and-outputs)).
+
+### Enable or disable it
+
+`enableServiceBus` has no default, so `azd up` asks whether to deploy the connector resources when the azd environment does not set it. To skip the prompt, set the value beforehand:
+
+```bash
+azd env set ENABLE_SERVICE_BUS true    # deploy the Service Bus connector resources
+azd env set ENABLE_SERVICE_BUS false   # leave the deployment unchanged
+azd up
+```
+
+#### Existing environments and CI
+
+Environments created before this option existed, and non-interactive runs such as `azd provision --no-prompt` or CI pipelines, cannot answer the prompt. Set `ENABLE_SERVICE_BUS` in those environments before provisioning; `azd env set ENABLE_SERVICE_BUS false` keeps the deployment unchanged. An answer given at the prompt is stored by azd in the environment configuration, not in the environment's `.env` file, so scripts that read `.env` do not see it.
+
+#### Optional variables
+
+These are azd inputs:
+
+| azd variable | Bicep parameter | Default | Purpose |
+|---|---|---|---|
+| `ENABLE_SERVICE_BUS` | `enableServiceBus` | none (azd prompts) | Deploy the Service Bus connector resources |
+| `SERVICE_BUS_SKU` | `serviceBusSkuName` | empty (see table below) | `Standard` or `Premium`; leave empty for the mode default |
+| `SERVICE_BUS_INPUT_QUEUE` | `serviceBusInputQueueName` | `contentflow-input` | Name of the queue that input pipelines read from |
+| `SERVICE_BUS_OUTPUT_QUEUE` | `serviceBusOutputQueueName` | `contentflow-output` | Name of the queue that output executors publish to |
+| `SERVICE_BUS_DUPLICATE_DETECTION` | `serviceBusRequiresDuplicateDetection` | `true` | `true` or `false`: create both queues with duplicate detection. On by default; `false` turns it off. Set it before the queues are created: changing it on existing queues fails provisioning (see [Duplicate detection](#duplicate-detection-on-by-default)) |
+| `SERVICE_BUS_DUPLICATE_DETECTION_WINDOW` | `serviceBusDuplicateDetectionWindow` | `PT10M` | Duplicate detection history window, an ISO 8601 duration from 20 seconds to 7 days; used only when duplicate detection is on |
+| `EXISTING_SERVICE_BUS_PRIVATE_DNS_ZONE_ID` | `existingServiceBusPrivateDnsZoneId` | empty | Resource ID of `privatelink.servicebus.windows.net` (`ailz-integrated` mode only) |
+
+The azd outputs `SERVICE_BUS_INPUT_QUEUE_NAME` and `SERVICE_BUS_OUTPUT_QUEUE_NAME` are the effective queue names after deployment. They use different names from the inputs on purpose, so a provisioning run never overwrites the values you set.
+
+### Behavior by deployment mode
+
+| | Basic mode | AILZ-integrated mode |
+|---|---|---|
+| **SKU** | Standard (default) | Premium (private endpoints require Premium) |
+| **Network** | Public endpoint | Public network access disabled; private endpoint in the landing zone private endpoint subnet |
+| **DNS** | Public DNS | Existing `privatelink.servicebus.windows.net` private DNS zone (not created by ContentFlow) |
+| **Authentication** | Microsoft Entra ID only | Microsoft Entra ID only |
+| **Prerequisite** | None | `EXISTING_SERVICE_BUS_PRIVATE_DNS_ZONE_ID` |
+
+Premium has a higher fixed cost than Standard; review the [Service Bus pricing](https://azure.microsoft.com/pricing/details/service-bus/) before enabling it in AILZ mode.
+
+### AILZ prerequisite: the private DNS zone
+
+In `ailz-integrated` mode the landing zone owns the DNS zones. The `privatelink.servicebus.windows.net` zone must exist and be linked to the landing zone virtual network. The helper script discovers it together with the other zones:
+
+```bash
+cd infra/scripts
+./get-ailz-resources.sh --auto-set   # sets EXISTING_SERVICE_BUS_PRIVATE_DNS_ZONE_ID in the azd environment
+```
+
+Without `--auto-set`, the zone ID is written to `ailz-resources.env`; set it manually if needed:
+
+```bash
+azd env set EXISTING_SERVICE_BUS_PRIVATE_DNS_ZONE_ID "<resource ID of privatelink.servicebus.windows.net>"
+```
+
+### Fail-fast checks
+
+The checks run only when `ENABLE_SERVICE_BUS` is `true`, and they stop the deployment before any resource is created:
+
+| Condition | Message (start) |
+|---|---|
+| `ailz-integrated` mode and no zone ID | `EXISTING_SERVICE_BUS_PRIVATE_DNS_ZONE_ID is required when the Service Bus connector is enabled in ailz-integrated mode. Run infra/scripts/get-ailz-resources.sh --auto-set ...` |
+| `ailz-integrated` mode and `SERVICE_BUS_SKU` set to `Standard` | `Service Bus SKU must be Premium in ailz-integrated mode (private endpoints require Premium). Set SERVICE_BUS_SKU to Premium or leave it empty.` |
+
+### Pipeline settings and outputs
+
+When enabled, these environment variables are set on the API and worker Container Apps. Pipelines reference them with `${ENV_VAR}` substitution:
+
+| Variable | Value |
+|---|---|
+| `SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE` | `<namespace>.servicebus.windows.net` |
+| `SERVICE_BUS_INPUT_QUEUE_NAME` | Input queue name |
+| `SERVICE_BUS_OUTPUT_QUEUE_NAME` | Output queue name |
+
+```yaml
+executors:
+  - id: receive
+    type: azure_service_bus_input
+    settings:
+      fully_qualified_namespace: "${SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE}"
+      queue_name: "${SERVICE_BUS_INPUT_QUEUE_NAME}"
+      batch_size: 1
+      polling_interval_seconds: 30
+  - id: publish
+    type: azure_service_bus_output
+    settings:
+      fully_qualified_namespace: "${SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE}"
+      entity_name: "${SERVICE_BUS_OUTPUT_QUEUE_NAME}"
+```
+
+The azd outputs `SERVICE_BUS_ENABLED`, `SERVICE_BUS_NAMESPACE_NAME`, `SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE`, `SERVICE_BUS_INPUT_QUEUE_NAME`, and `SERVICE_BUS_OUTPUT_QUEUE_NAME` are written to the azd environment (when the connector is disabled, `SERVICE_BUS_ENABLED` is `false` and the other outputs are empty strings). No secret or connection string is output. A working pipeline example is in `contentflow-lib/samples/45-service-bus-connector/`.
+
+### Message producers and consumers
+
+- Producers need network access to the namespace (private connectivity in AILZ mode) and the **Azure Service Bus Data Sender** role on the namespace or the input queue. Shared key authentication is disabled.
+- A message body is JSON (or text). To pass a large payload (claim check), send a reference to a blob and set `blob_reference_field` on the input executor. `allowed_blob_storage_account` is then required: a reference to any other account is rejected. The executor maps the reference to the content identifier (`source_type: azure_blob`, `source_name` = the storage account, plus `container` and `path`) so an `azure_blob_content_retriever` executor can fetch the payload; the message origin stays in `data.service_bus.source` (`<namespace>/<entity>`). The ContentFlow identity needs read access (for example **Storage Blob Data Reader**) on that storage account.
+- Messages that cannot be mapped, including any blob reference error, are dead-lettered with reason `InvalidMessage`; messages that fail the optional content checks (below) use the reason `ContentValidationFailed`. Messages whose hand-off fails are redelivered and moved to the dead-letter queue after 10 delivery attempts. Monitor the dead-letter queues.
+- Optional content checks on the input executor isolate well-formed messages that do not meet the pipeline's contract, before an execution starts. `required_fields` lists dot paths in the JSON body that must exist and be non-empty (for example `incident.id, severity`); `json_schema` is a JSON schema (an object, JSON text, or `${ENV_VAR}` holding JSON text) that the body must satisfy. The schema is checked when the executor is created, and its references must resolve inside the schema itself (remote documents are never fetched). A message that fails is dead-lettered with reason `ContentValidationFailed` (abandoned when `dead_letter_invalid_messages` is `false`). The dead-letter description lists failing locations only, for example `Content validation failed: missing or empty: incident.id; /severity [#/properties/severity/enum]`: at most 10 entries plus the number omitted, and at most 4,096 characters. It never contains field values, allowed values, or message keys that the schema does not declare (shown as `*`). Without these settings nothing changes.
+- Consumers of the output queue need the **Azure Service Bus Data Receiver** role.
+
+### Duplicate detection (on by default)
+
+Producers retry, so the same message can arrive more than once. By default the deployment creates the input and output queues with duplicate detection: Service Bus discards a message whose message ID it has already seen within a time window (10 minutes by default). Nothing needs to be set for that. To turn it off, or to change the window, set the azd values **before the `azd up` that creates the queues**:
+
+```bash
+azd env set SERVICE_BUS_DUPLICATE_DETECTION false          # accepted values: true (default) or false
+azd env set SERVICE_BUS_DUPLICATE_DETECTION_WINDOW PT10M   # optional: ISO 8601 duration, 20 seconds to 7 days (default PT10M)
+azd up
+```
+
+- **On by default.** With the value unset or `true`, new queues are created with duplicate detection and the history window. With `false`, the queues are created with the same properties as before this option existed, and the window value is ignored.
+- **Upgrade note: queues created without detection.** A deployment whose queues were created without duplicate detection (before this default, or outside this template) must keep that setting: run `azd env set SERVICE_BUS_DUPLICATE_DETECTION false` before provisioning, or recreate the queues or use new queue names. Otherwise provisioning fails with error 40000 (below).
+- **Set when the queues are created; changing it later fails provisioning.** Service Bus does not allow enabling or disabling duplicate detection on a queue that already exists. A provisioning run that changes the value for existing queues fails with `Bad Request`, sub code 40000 (`The value for the 'requiresDuplicateDetection' property of an existing Queue(or Topic) can't be changed`). This also applies to setting `SERVICE_BUS_DUPLICATE_DETECTION` to `false` on queues that were created with detection. To recover from a failed run, set the azd value back to the one the queues were created with. To change it for a deployment whose queues already exist, drain the queues, delete them, and provision again, or set new queue names (`SERVICE_BUS_INPUT_QUEUE`, `SERVICE_BUS_OUTPUT_QUEUE`) and point producers and consumers to them. Deleting a queue discards the messages it still holds. The window can be changed later only on a queue that was created with detection enabled. Reference: [Service Bus Resource Manager exceptions](https://learn.microsoft.com/azure/service-bus-messaging/service-bus-resource-manager-exceptions).
+- **Producers must set the message ID to a business key for it to have effect.** Detection compares message IDs only: use a value that identifies the logical event (for example the event or incident identifier), and set it on every message. Messages without a meaningful ID are not recognized as duplicates, and two different events that share an ID are treated as duplicates. The ContentFlow output executor already builds a deterministic message ID (`message_id_template`).
+- **Tier.** The Basic tier does not support duplicate detection. The deployment creates a Standard or Premium namespace, so the default works in both deployment modes.
+- **Window and throughput.** Service Bus keeps a history of message IDs for the whole window, which reduces throughput as the window grows. Keep it as short as the producers' retry horizon.
+
+For Terraform, see the [module README](terraform/modules/service-bus/README.md). Background: [Duplicate detection](https://learn.microsoft.com/azure/service-bus-messaging/duplicate-detection) and [Enable duplicate message detection](https://learn.microsoft.com/azure/service-bus-messaging/enable-duplicate-detection).
+
+### Delivery guarantee and processing each message once
+
+Service Bus delivers at least once: a producer retries, a message whose completion fails after the hand-off (lock lost, connection error) is redelivered, and the same event can be sent again as a new message. The worker processes each message once per pipeline anyway:
+
+- **Idempotent intake (always on).** The source worker claims each message's idempotency key before it queues the processing task. The key is the message ID, or the values of `idempotency_key_fields` in the JSON body when the pipeline sets them (a business key, for example `event.id, event.last_modified`, which also catches the same event sent with a new message ID). A message whose key is completed, or claimed by a run still in progress, is completed as a duplicate, starts no execution, and is listed in the vault as a completed execution that "skipped duplicate item(s)". A run that completes marks its keys completed for `idempotency_retention_seconds` (7 days by default); a run that fails releases them, so the event can be sent again; a run that never ends (for example a stopped worker) stops blocking its keys after `idempotency_lease_seconds` (1 hour by default).
+- **The claims** are documents in the Cosmos DB container `content_idempotency`, which every deployment creates (time to live enabled; each document expires on its own). A document holds a hash of the pipeline and the key, never the key values. Existing deployments must provision the infrastructure (`azd provision`, or `azd up`) before they run this worker version: without the container, Service Bus batches are handed back to the queue and dead-lettered after 10 deliveries.
+- **One run per task.** The processing worker renews a task's queue message before it runs it and keeps it invisible while the run lasts, so a long run is not picked up by a second worker. A task received again after its execution completed is removed without running.
+
+Consumers of the output queue should still be idempotent by message ID. The output executor builds its message ID from the content item (default `{id.unique_id}-{executor_id}`), so a repeated run produces the same ID. [Duplicate detection](#duplicate-detection-on-by-default) stays useful in front of the intake: it discards a producer retry with the same message ID before any work, and Service Bus lets you set it only when the queues are created (changing it on existing queues fails provisioning).
+
+### Polling interval
+
+The worker reads `polling_interval_seconds` from the saved pipeline when it first schedules it. If the setting is absent, it uses the worker's `DEFAULT_POLLING_INTERVAL_SECONDS` (60 seconds when the deployment sets `contentflow.worker.DEFAULT_POLLING_INTERVAL_SECONDS` in App Configuration, as the basic-mode post-provision hook does, otherwise the code default of 300), not the catalog default. Only pipelines attached to a vault are polled. The scheduler checks for ready pipelines every `SCHEDULER_SLEEP_INTERVAL_SECONDS` (5 seconds by default), which is the lower bound of the effective interval. Each polling cycle receives up to `max_results` messages (default 100) before the next wait.
+
+### Disable it later
+
+Set `ENABLE_SERVICE_BUS` to `false` and run `azd up` (or `azd provision`). The environment variables are removed from the API and worker, and the Service Bus outputs become empty. Provisioning is incremental, so an existing namespace is not deleted; remove it manually when you no longer need it.
+
+### Terraform
+
+The azd deployment stays on Bicep. For platform teams that manage infrastructure with Terraform, `infra/terraform/modules/service-bus` is a standalone module that creates the same namespace, queues, role assignments, and private endpoint behavior for both modes, and exposes `app_environment_variables` to wire into Container Apps. See its [README](terraform/modules/service-bus/README.md).
+
+---
+
 ## Structure
 
 ```
@@ -508,9 +667,12 @@ infra/
 │       ├── container-registry.bicep
 │       ├── cosmos-db.bicep
 │       ├── log-analytics-ws.bicep
+│       ├── service-bus.bicep      # Optional Service Bus connector
 │       ├── storage.bicep
 │       ├── user-assigned-identity.bicep
 │       └── ai-foundry.bicep
+├── terraform/                 # Standalone Terraform modules (azd deploys with Bicep)
+│   └── modules/service-bus/
 └── scripts/                   # Deployment automation scripts
     ├── pre-provision.sh       # Pre-provisioning checks
     ├── post-provision.sh      # Post-provisioning setup
@@ -549,6 +711,7 @@ Each module is a reusable component:
 - **container-registry.bicep**: Azure Container Registry
 - **cosmos-db.bicep**: Cosmos DB account with containers
 - **log-analytics-ws.bicep**: Log Analytics Workspace
+- **service-bus.bicep**: Optional Service Bus namespace, queues, roles, and private endpoint (see [Optional: Azure Service Bus connector](#optional-azure-service-bus-connector))
 - **storage.bicep**: Storage Account with blob container and queue
 - **user-assigned-identity.bicep**: Managed Identity
 - **ai-foundry.bicep**: AI Foundry Hub and Project
@@ -709,6 +872,7 @@ The infrastructure sets these key outputs:
 - `API_ENDPOINT` - API service URL
 - `WORKER_ENDPOINT` - Worker service URL
 - `WEB_ENDPOINT` - Web application URL
+- `SERVICE_BUS_ENABLED`, `SERVICE_BUS_NAMESPACE_NAME`, `SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE`, `SERVICE_BUS_INPUT_QUEUE_NAME`, `SERVICE_BUS_OUTPUT_QUEUE_NAME` - Optional Service Bus connector (empty when disabled)
 
 ## Best Practices
 

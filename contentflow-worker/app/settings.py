@@ -47,6 +47,7 @@ class WorkerSettings(BaseModel):
     COSMOS_DB_CONTAINER_VAULTS: str = Field(default="vaults", description="Container for vaults")
     COSMOS_DB_CONTAINER_VAULT_EXECUTION_LOCKS: str = Field(default="vault_exec_locks", description="Container for distributed locks")
     COSMOS_DB_CONTAINER_CRAWL_CHECKPOINTS: str = Field(default="vault_crawl_checkpoints", description="Container for vault input executor crawling checkpoints")
+    COSMOS_DB_CONTAINER_IDEMPOTENCY: str = Field(default="content_idempotency", description="Container for idempotency claims of input keys (time to live enabled)")
     
     # Blob Storage settings (for content retrieval)
     BLOB_STORAGE_ACCOUNT_NAME: str = Field(description="Azure Blob Storage account name")
@@ -93,6 +94,7 @@ class WorkerSettings(BaseModel):
             "COSMOS_DB_CONTAINER_VAULT_EXECUTIONS": os.getenv("COSMOS_DB_CONTAINER_VAULT_EXECUTIONS", "vault_executions"),
             "COSMOS_DB_CONTAINER_VAULT_EXECUTION_LOCKS": os.getenv("COSMOS_DB_CONTAINER_VAULT_EXECUTION_LOCKS", "vault_exec_locks"),
             "COSMOS_DB_CONTAINER_CRAWL_CHECKPOINTS": os.getenv("COSMOS_DB_CONTAINER_CRAWL_CHECKPOINTS", "vault_crawl_checkpoints"),
+            "COSMOS_DB_CONTAINER_IDEMPOTENCY": os.getenv("COSMOS_DB_CONTAINER_IDEMPOTENCY", "content_idempotency"),
             "DEFAULT_POLLING_INTERVAL_SECONDS": int(os.getenv("DEFAULT_POLLING_INTERVAL_SECONDS", "300")),
             "SCHEDULER_SLEEP_INTERVAL_SECONDS": int(os.getenv("SCHEDULER_SLEEP_INTERVAL_SECONDS", "5")),
             "LOCK_TTL_SECONDS": int(os.getenv("LOCK_TTL_SECONDS", "300")),
