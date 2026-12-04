@@ -13,9 +13,10 @@ RUN apt-get update && apt-get install -y \
 # Copy contentflow-lib first (shared dependency)
 COPY contentflow-lib /app/contentflow-lib
 
-# Install contentflow-lib
+# Install contentflow-lib. The constraints file pins the agent-framework packages
+# to the versions in uv.lock (pip cannot resolve their pre-releases on its own).
 WORKDIR /app/contentflow-lib
-RUN pip install --no-cache-dir -e .
+RUN pip install --no-cache-dir -c constraints-agent-framework.txt -e .
 
 # Switch to Worker directory
 WORKDIR /app/contentflow-worker
@@ -23,8 +24,8 @@ WORKDIR /app/contentflow-worker
 # Copy Worker requirements
 COPY contentflow-worker/requirements.txt .
 
-# Install Python dependencies
-RUN pip install --no-cache-dir -r requirements.txt
+# Install Python dependencies (same constraints as the library install)
+RUN pip install --no-cache-dir -c /app/contentflow-lib/constraints-agent-framework.txt -r requirements.txt
 
 # Copy worker code
 COPY contentflow-worker/ .

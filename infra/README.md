@@ -695,6 +695,21 @@ azd env get-values
 
 ---
 
+## Refreshing the agent-framework constraints file
+
+`contentflow-lib/constraints-agent-framework.txt` pins the `agent-framework*` packages to the versions in `contentflow-lib/uv.lock`. The API and worker Dockerfiles install with `pip install -c <file>` because `pip` cannot resolve the pre-release subpackages that `agent-framework==1.0.0` needs (it skips pre-releases), while `uv` can. Refresh the file whenever `uv.lock` changes the agent-framework versions (for example after `uv lock`). From `contentflow-lib`, run this Python snippet and replace the pin lines of the file with its output, keeping the header comment:
+
+```python
+import re, pathlib
+text = pathlib.Path("uv.lock").read_text(encoding="utf-8")
+pins = re.findall(r'^\[\[package\]\]\nname = "(agent-framework[^"]*)"\nversion = "([^"]+)"', text, re.M)
+print("\n".join(f"{n}=={v}" for n, v in sorted(pins)))
+```
+
+Then rebuild the images (`azd deploy`) to confirm that `pip` still resolves.
+
+---
+
 ## Environment Variables
 
 The infrastructure sets these key outputs:
