@@ -52,6 +52,7 @@
 - **Parallel Processing**: Fan-out/fan-in patterns with result aggregation
 - **Batch Operations**: Efficient processing of large document collections
 - **Sub-Pipelines**: Hierarchical workflow composition for complex scenarios
+- **Azure Service Bus Connector (optional)**: Trigger pipelines from queue or topic messages and publish results with the `azure_service_bus_input` and `azure_service_bus_output` executors; the namespace is deployed only when you enable it (`ENABLE_SERVICE_BUS`), in both deployment modes
 - **Error Handling**: Automatic retry logic and graceful degradation
 
 ### 🧠 AI Integration

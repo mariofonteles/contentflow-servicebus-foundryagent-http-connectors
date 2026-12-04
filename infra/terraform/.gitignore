@@ -1,0 +1,7 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+# Modules are consumed by a root configuration that owns its lock file
+.terraform.lock.hcl
+*.tfvars
+!*.tfvars.example

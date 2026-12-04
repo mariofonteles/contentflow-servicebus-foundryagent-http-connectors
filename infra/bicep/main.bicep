@@ -60,6 +60,9 @@ param existingContainerAppsEnvPrivateDnsZoneId string = ''
 @description('Resource ID of existing Key Vault Private DNS Zone (optional)')
 param existingKeyVaultPrivateDnsZoneId string = ''
 
+@description('Resource ID of existing Service Bus Private DNS Zone, privatelink.servicebus.windows.net (required for ailz-integrated mode only when enableServiceBus is true)')
+param existingServiceBusPrivateDnsZoneId string = ''
+
 @description('Resource ID of existing Log Analytics Workspace from AI Landing Zone (optional, will create new if not provided)')
 param existingLogAnalyticsWorkspaceId string = ''
 
@@ -95,6 +98,20 @@ param workerAPIEnabled bool = true
 
 @description('Queue name for worker tasks')
 param workerQueueName string = 'contentflow-execution-requests'
+
+// ========== SERVICE BUS CONNECTOR (OPTIONAL) ==========
+@description('Optional: deploy an Azure Service Bus namespace with input and output queues for the Service Bus connector. Answering false keeps the deployment unchanged.')
+param enableServiceBus bool
+
+@description('Service Bus SKU. Leave empty for the default: Standard in basic mode, Premium in ailz-integrated mode (private endpoints require Premium).')
+@allowed(['', 'Standard', 'Premium'])
+param serviceBusSkuName string = ''
+
+@description('Name of the Service Bus queue that input pipelines read from')
+param serviceBusInputQueueName string = 'contentflow-input'
+
+@description('Name of the Service Bus queue that output executors publish to')
+param serviceBusOutputQueueName string = 'contentflow-output'
 
 // ========== DEPLOYMENT MODE VALIDATION ==========
 var isBasic = deploymentMode == 'basic'
@@ -146,7 +163,28 @@ var networkConfig = isAILZIntegrated ? {
   publicNetworkAccess: 'Enabled'
 }
 
+// Service Bus (optional connector). The fail() checks run only when enableServiceBus is true.
+var serviceBusEffectiveSkuName = serviceBusSkuName == 'Premium'
+  ? 'Premium'
+  : (serviceBusSkuName == 'Standard' ? 'Standard' : (isAILZIntegrated ? 'Premium' : 'Standard'))
+
+var serviceBusValidatedSkuName = enableServiceBus
+  ? ((isAILZIntegrated && serviceBusEffectiveSkuName != 'Premium')
+      ? fail('Service Bus SKU must be Premium in ailz-integrated mode (private endpoints require Premium). Set SERVICE_BUS_SKU to Premium or leave it empty.')
+      : serviceBusEffectiveSkuName)
+  : serviceBusEffectiveSkuName
+
+var serviceBusPrivateDnsZoneId = (enableServiceBus && isAILZIntegrated)
+  ? (!empty(existingServiceBusPrivateDnsZoneId)
+      ? existingServiceBusPrivateDnsZoneId
+      : fail('EXISTING_SERVICE_BUS_PRIVATE_DNS_ZONE_ID is required when the Service Bus connector is enabled in ailz-integrated mode. Run infra/scripts/get-ailz-resources.sh --auto-set to discover privatelink.servicebus.windows.net, or set it with azd env set.'))
+  : ''
+
+// Referencing the validated zone ID here makes the check run before the namespace is deployed.
+var serviceBusPrivateEndpointSubnetId = (isAILZIntegrated && !empty(serviceBusPrivateDnsZoneId)) ? networkConfig.privateEndpointSubnetId : ''
+
 // Resource names
+var serviceBusNamespaceName = 'sb-${resourceToken}'
 var userAssignedIdentityName = 'id-${resourceToken}'
 var logAnalyticsWorkspaceName = 'log-${resourceToken}'
 var appInsightsName = 'appi-${resourceToken}'
@@ -503,6 +541,53 @@ module appConfigStoreKeys 'modules/app-config-store-keys.bicep' = if (!isAILZInt
   ]
 }
 
+// ========== SERVICE BUS (OPTIONAL) ==========
+// Created only when enableServiceBus is true; Entra ID only access, private endpoint in AILZ mode
+module serviceBus 'modules/service-bus.bicep' = if (enableServiceBus) {
+  name: 'serviceBus-${resourceToken}'
+  params: {
+    serviceBusNamespaceName: serviceBusNamespaceName
+    location: location
+    skuName: serviceBusValidatedSkuName
+    inputQueueName: serviceBusInputQueueName
+    outputQueueName: serviceBusOutputQueueName
+    dataRolePrincipalIds: [userAssignedIdentity.outputs.principalId]
+    deployerPrincipalId: principalId
+    enablePrivateEndpoint: isAILZIntegrated
+    privateEndpointSubnetId: serviceBusPrivateEndpointSubnetId
+    tags: tags
+  }
+}
+
+// Register the namespace private endpoint in the existing AILZ private DNS zone (same pattern as storage, cosmos, ACR)
+module serviceBusDnsZoneGroup 'modules/private-endpoint-dns-zone-group.bicep' = if (enableServiceBus && isAILZIntegrated) {
+  name: 'servicebus-dns-zone-group-${resourceToken}'
+  params: {
+    privateEndpointName: '${serviceBusNamespaceName}-pe'
+    privateDnsZoneId: serviceBusPrivateDnsZoneId
+    location: location
+  }
+  dependsOn: [
+    serviceBus
+  ]
+}
+
+// Settings consumed by pipelines through ${ENV_VAR} substitution; empty when the connector is disabled
+var serviceBusEnvironmentVariables = enableServiceBus ? [
+  {
+    name: 'SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE'
+    value: serviceBus!.outputs.fullyQualifiedNamespace
+  }
+  {
+    name: 'SERVICE_BUS_INPUT_QUEUE_NAME'
+    value: serviceBusInputQueueName
+  }
+  {
+    name: 'SERVICE_BUS_OUTPUT_QUEUE_NAME'
+    value: serviceBusOutputQueueName
+  }
+] : []
+
 // ========== CONTAINER REGISTRY WITH PRIVATE ENDPOINT SUPPORT ==========
 // Always create a new Container Registry per workload (Zero Trust / workload isolation)
 module containerRegistry 'modules/container-registry.bicep' = {
@@ -584,7 +669,7 @@ module apiContainerApp 'modules/container-app.bicep' = {
     memoryInGB: '4Gi'
     minReplicas: 1
     maxReplicas: 2
-    environmentVariables: [
+    environmentVariables: concat([
       {
         name: 'AZURE_APP_CONFIG_ENDPOINT'
         value: appConfigStore!.outputs.endpoint
@@ -597,7 +682,7 @@ module apiContainerApp 'modules/container-app.bicep' = {
         name: 'AZURE_CLIENT_ID'
         value: userAssignedIdentity.outputs.clientId
       }
-    ]
+    ], serviceBusEnvironmentVariables)
     tags: union(tags, { 'azd-service-name': 'api' })
   }
   dependsOn: [
@@ -622,7 +707,7 @@ module workerContainerApp 'modules/container-app.bicep' = {
     memoryInGB: '4Gi'
     minReplicas: 1
     maxReplicas: 3
-    environmentVariables: [
+    environmentVariables: concat([
       {
         name: 'AZURE_APP_CONFIG_ENDPOINT'
         value: appConfigStore!.outputs.endpoint
@@ -635,7 +720,7 @@ module workerContainerApp 'modules/container-app.bicep' = {
         name: 'AZURE_CLIENT_ID'
         value: userAssignedIdentity.outputs.clientId
       }
-    ]
+    ], serviceBusEnvironmentVariables)
     tags: union(tags, { 'azd-service-name': 'worker' })
   }
   dependsOn: [
@@ -720,3 +805,10 @@ output CAE_STATIC_IP string = containerAppsEnvironment.outputs.staticIp
 output CAE_DEFAULT_DOMAIN string = containerAppsEnvironment.outputs.defaultDomain
 // - RESOURCE_TOKEN: Unique suffix used in all resource names, needed to construct Container App FQDNs for App Gateway backend host headers
 output RESOURCE_TOKEN string = resourceToken
+
+// Service Bus connector outputs (empty strings when the connector is disabled)
+output SERVICE_BUS_ENABLED bool = enableServiceBus
+output SERVICE_BUS_NAMESPACE_NAME string = enableServiceBus ? serviceBus!.outputs.name : ''
+output SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE string = enableServiceBus ? serviceBus!.outputs.fullyQualifiedNamespace : ''
+output SERVICE_BUS_INPUT_QUEUE_NAME string = enableServiceBus ? serviceBus!.outputs.inputQueueName : ''
+output SERVICE_BUS_OUTPUT_QUEUE_NAME string = enableServiceBus ? serviceBus!.outputs.outputQueueName : ''

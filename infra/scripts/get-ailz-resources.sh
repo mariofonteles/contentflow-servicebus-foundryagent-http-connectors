@@ -227,6 +227,10 @@ echo ""
 get_resource_id "Key Vault Private DNS Zone" "EXISTING_KEY_VAULT_PRIVATE_DNS_ZONE_ID" \
     "az network private-dns zone show --name privatelink.vaultcore.azure.net --resource-group $AILZ_RG --query id -o tsv"
 
+# Required only when the optional Service Bus connector is enabled (ENABLE_SERVICE_BUS=true)
+get_resource_id "Service Bus Private DNS Zone" "EXISTING_SERVICE_BUS_PRIVATE_DNS_ZONE_ID" \
+    "az network private-dns zone show --name privatelink.servicebus.windows.net --resource-group $AILZ_RG --query id -o tsv"
+
 get_resource_id "Log Analytics Workspace" "EXISTING_LOG_ANALYTICS_WORKSPACE_ID" \
     "az monitor log-analytics workspace list --resource-group $AILZ_RG --query '[0].id' -o tsv"
 
