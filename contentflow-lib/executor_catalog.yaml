@@ -5588,6 +5588,136 @@ executor_catalog:
       description_long: "Filter Content item fields by selecting only specific fields or excluding unwanted fields. Supports wildcard patterns, nested field selection, conditional filtering, and privacy-focused data masking for GDPR compliance and payload optimization."
 
   ########################################################
+  # Template Renderer Executor
+  - id: template_renderer
+    name: "Template Renderer"
+    description: "Render a text or HTML document (for example the body of a notification email) from content fields with a sandboxed Jinja2 template, and write it back into the content item. HTML output is escaped by default. Escaping makes values safe in HTML text and in quoted attribute values; it does not make values safe as javascript: or data: URLs in href or src attributes, nor inside <script> or <style> blocks."
+    module_path: contentflow.executors.template_renderer_executor
+    class_name: TemplateRendererExecutor
+    tags: [transform, template, render, html, notification]
+    category: "transform"
+    version: "1.0"
+
+    settings_schema:
+      # ---- Common settings ----
+      enabled:
+        type: boolean
+        title: "Enabled"
+        description: "Enable or disable this executor"
+        required: false
+        default: true
+        ui_component: "checkbox"
+
+      condition:
+        type: string
+        title: "Condition"
+        description: "Condition expression evaluated per content item. Items that do not satisfy it pass through unchanged."
+        required: false
+        default: null
+        ui_component: "textarea"
+
+      fail_pipeline_on_error:
+        type: boolean
+        title: "Fail Pipeline On Error"
+        description: "Stop the pipeline when a template fails to render. Turning this off requires Continue On Error to be on."
+        required: false
+        default: true
+        ui_component: "checkbox"
+
+      debug_mode:
+        type: boolean
+        title: "Debug Mode"
+        description: "Enable debug logging (executor, content identifier and output length only; rendered output and content values are never logged)"
+        required: false
+        default: false
+        ui_component: "checkbox"
+
+      # ---- Template source ----
+      template:
+        type: string
+        title: "Template"
+        description: "Inline Jinja2 template rendered against each content item. Content fields are available as variables, plus content_id (the canonical identifier of the item). Required unless Template File is set. With Strict Undefined on, test optional fields with 'is defined'. Supports ${ENV_VAR} syntax."
+        required: false
+        default: null
+        ui_component: "textarea"
+
+      template_file:
+        type: string
+        title: "Template File"
+        description: "Template file to render, relative to Template Folder (for example alerts/incident.html). Paths that resolve outside the folder are rejected, and files included or extended by the template must be inside the same folder. The file is read when the executor is created. Set either Template or Template File, not both. Supports ${ENV_VAR} syntax."
+        required: false
+        default: null
+        ui_component: "input"
+
+      template_base_dir:
+        type: string
+        title: "Template Folder"
+        description: "Folder that holds the template files (for example a folder mounted into the container). Required when Template File is set. Supports ${ENV_VAR} syntax."
+        required: false
+        default: null
+        ui_component: "input"
+
+      # ---- Output settings ----
+      output_field:
+        type: string
+        title: "Output Field"
+        description: "Field in content.data that receives the rendered text. Dot notation (for example email.body) creates intermediate objects. With Continue On Error, a failure message is written to <output_field>_error. Supports ${ENV_VAR} syntax."
+        required: false
+        default: "rendered"
+        ui_component: "input"
+
+      output_format:
+        type: string
+        title: "Output Format"
+        description: "html escapes the output of every expression (default); text does not escape. Supports ${ENV_VAR} syntax."
+        required: false
+        default: "html"
+        options: ["html", "text"]
+        ui_component: "select"
+
+      # ---- Rendering behaviour ----
+      strict_undefined:
+        type: boolean
+        title: "Strict Undefined"
+        description: "Fail the render when the template uses a field the content item does not have. When off, missing fields render as empty text."
+        required: false
+        default: true
+        ui_component: "checkbox"
+
+      # ---- Parallel executor settings ----
+      max_concurrent:
+        type: integer
+        title: "Max Concurrent"
+        description: "Maximum number of content items rendered in parallel"
+        required: false
+        default: 5
+        min: 1
+        max: 50
+        increment: 1
+        ui_component: "number"
+
+      timeout_secs:
+        type: integer
+        title: "Timeout Seconds"
+        description: "Timeout per content item in seconds. A render that takes longer fails like any other render error (TimeoutError)."
+        required: false
+        default: 300
+        min: 10
+        ui_component: "number"
+
+      continue_on_error:
+        type: boolean
+        title: "Continue On Error"
+        description: "Keep the item in the pipeline when its template fails to render: the output field is set to null and <output_field>_error holds a message with the error kind and template line (never content values). When off, a render failure fails the item. Must be on when Fail Pipeline On Error is off."
+        required: false
+        default: false
+        ui_component: "checkbox"
+
+    ui_metadata:
+      icon: "file-text"
+      description_short: "Render text or HTML from content fields"
+      description_long: "Renders a text or HTML document, for example a notification email body, from the fields of each content item with a sandboxed Jinja2 template (inline, or from a file in one approved folder). HTML output is escaped by default, and templates cannot modify the content item or load other templates. Escaping makes values safe in HTML text and in quoted attribute values; it does not make values safe as javascript: or data: URLs in href or src attributes, nor inside <script> or <style> blocks. Rendered output and content values are never written to logs or error messages."
+  ########################################################
   # GPT-RAG Search Index Document Generator Executor
   - id: gptrag_search_index_document_generator
     name: "GPT-RAG Search Index Document Generator"
