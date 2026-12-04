@@ -10,15 +10,28 @@ Supports both:
 """
 
 import logging
+import re
 import yaml
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-from agent_framework import Workflow, WorkflowBuilder, WorkflowExecutor
+from agent_framework import Workflow, WorkflowBuilder
+
+from contentflow.utils.secure_condition_evaluator import (
+    ComparisonOperator,
+    ConditionGroup,
+    SecureConditionEvaluator,
+)
 
 from ..executors import ExecutorRegistry, ExecutorInstanceConfig
+from ._routing import ROUTER_ID_PREFIX, ConditionalRouter, RouteTarget, is_router_id, router_id_for
+from ._subworkflow import SubPipelineExecutor
 
 logger = logging.getLogger("contentflow.lib.pipeline.factory")
+
+# Edge types that route items by condition, and the keys a conditional target accepts
+CONDITIONAL_EDGE_TYPES = ("conditional", "conditional_parallel")
+CONDITIONAL_TARGET_KEYS = ("target", "condition")
 
 class PipelineFactory:
     """
@@ -340,7 +353,7 @@ class PipelineFactory:
         following the agent-framework pattern for WorkflowBuilder.register_executor().
         
         Supports dynamic (ExecutorRegistry) loading.
-        Also handles subworkflow executors by wrapping them in WorkflowExecutor.
+        Also handles subworkflow executors by wrapping them in SubPipelineExecutor.
         
         Args:
             pipeline_config: Pipeline configuration dict
@@ -353,6 +366,12 @@ class PipelineFactory:
         for exec_def in pipeline_config.get('executors', []):
             executor_id = exec_def['id']
             executor_type = exec_def['type']
+            
+            if is_router_id(executor_id):
+                raise ValueError(
+                    f"Executor id '{executor_id}' is reserved: ids starting with "
+                    f"'{ROUTER_ID_PREFIX}' are used internally for conditional edges"
+                )
             
             # Check if this executor references a subworkflow
             # Pattern: type can be 'subworkflow' with a 'workflow' setting
@@ -374,9 +393,9 @@ class PipelineFactory:
                     # Get allow_direct_output setting (default False)
                     allow_direct_output = exec_def.get('settings', {}).get('allow_direct_output', False)
                     
-                    # Create lambda that returns a WorkflowExecutor wrapping the subworkflow
+                    # Create lambda that returns a SubPipelineExecutor wrapping the subworkflow
                     # Use default arguments to capture variables properly in closure
-                    executor_factories[executor_id] = lambda sw=subworkflow, eid=executor_id, ado=allow_direct_output: WorkflowExecutor(
+                    executor_factories[executor_id] = lambda sw=subworkflow, eid=executor_id, ado=allow_direct_output: SubPipelineExecutor(
                         sw,
                         id=eid,
                         allow_direct_output=ado
@@ -531,6 +550,9 @@ class PipelineFactory:
         - Sequential edges: from: step1, to: step2
         - Parallel fan-out: from: step1, to: [step2, step3, step4]
         - Join fan-in: from: [step1, step2], to: step3
+        - Conditional edges: from: step1, to: [{target: step2, condition: "..."}, ...]
+          (type: conditional routes each item to the first matching target,
+          type: conditional_parallel to every matching target)
         
         Args:
             executor_factories: Dict of executor factory functions (lambdas)
@@ -561,11 +583,14 @@ class PipelineFactory:
         for edge_def in edges:
             edge_type = edge_def.get('type', 'sequential')
             
-            if edge_type == 'sequential':
+            if self._is_conditional_edge(edge_def):
+                self._add_conditional_edges(builder, executor_factories, executor_instances, edge_def)
+            elif edge_type == 'sequential':
                 self._add_sequential_edge(builder, executor_factories, executor_instances, edge_def)
             elif edge_type == 'parallel':
                 self._add_parallel_edges(builder, executor_factories, executor_instances, edge_def)
             elif edge_type == 'join':
+                self._check_join_edge(edge_def)
                 self._add_join_edges(builder, executor_factories, executor_instances, edge_def)
             else:
                 logger.warning(f"Unknown edge type '{edge_type}', treating as sequential")
@@ -623,15 +648,13 @@ class PipelineFactory:
                 sources.add(from_exec)
             
             # Handle to being a list, dict list (conditional), or single value
-            if isinstance(to_exec, list):
-                if to_exec and isinstance(to_exec[0], dict):
-                    # Conditional edges
-                    targets.update(t.get('target') for t in to_exec if 'target' in t)
-                else:
-                    # Parallel edges
-                    targets.update(to_exec)
-            elif to_exec:
-                targets.add(to_exec)
+            for to_item in (to_exec if isinstance(to_exec, list) else [to_exec]):
+                if isinstance(to_item, dict):
+                    # Conditional edge target
+                    if isinstance(to_item.get('target'), str):
+                        targets.add(to_item['target'])
+                elif to_item:
+                    targets.add(to_item)
         
         # Start executor should be in sources but not in targets
         start_candidates = sources - targets
@@ -766,6 +789,201 @@ class PipelineFactory:
         
         # Note: Agent Framework handles fan-in naturally when multiple edges point to same target
         # The wait_strategy is informational for now, could be used with custom executors
+    
+    @staticmethod
+    def _target_entries(to: Any) -> List[Any]:
+        """The entries of an edge's ``to``, whether it is a list or a single value."""
+        return to if isinstance(to, list) else [to]
+    
+    def _is_conditional_edge(self, edge_def: Dict[str, Any]) -> bool:
+        """
+        Whether an edge routes items by condition.
+        
+        That is the case for the ``conditional`` and ``conditional_parallel`` types, and for
+        ``sequential`` (or no type) and ``parallel`` edges whose ``to`` holds target objects.
+        """
+        edge_type = edge_def.get('type', 'sequential')
+        if edge_type in CONDITIONAL_EDGE_TYPES:
+            return True
+        if edge_type in ('sequential', 'parallel'):
+            return any(isinstance(t, dict) for t in self._target_entries(edge_def.get('to')))
+        return False
+    
+    def _check_join_edge(self, edge_def: Dict[str, Any]) -> None:
+        """Reject conditions on a join edge (a join waits for every incoming branch)."""
+        if any(isinstance(t, dict) for t in self._target_entries(edge_def.get('to'))):
+            raise ValueError(
+                f"Join edge from {edge_def.get('from')}: conditions are not supported on join edges; "
+                "put the condition on the edge that leads into the branch"
+            )
+    
+    @classmethod
+    def _invalid_regex_in(cls, group: ConditionGroup) -> Optional[str]:
+        """
+        The first problem with a ``regex_match`` pattern in a parsed condition (nested groups
+        included), or None. Parsing only stores the pattern; without this check an invalid one
+        would fail every item at run time.
+        """
+        for condition in group.conditions:
+            if isinstance(condition, ConditionGroup):
+                problem = cls._invalid_regex_in(condition)
+                if problem:
+                    return problem
+            elif condition.operator == ComparisonOperator.REGEX_MATCH:
+                if not isinstance(condition.value, str):
+                    return f"'{condition.field_path} regex_match' needs a quoted regular expression"
+                try:
+                    re.compile(condition.value)
+                except re.error as e:
+                    return f"invalid regular expression '{condition.value}': {e}"
+        return None
+    
+    def _parse_conditional_targets(
+        self,
+        from_id: str,
+        to: Any,
+        first_match: bool
+    ) -> List[RouteTarget]:
+        """
+        Validate and parse the targets of a conditional edge.
+        
+        Raises:
+            ValueError: naming the edge (its source) and the target, never item data
+        """
+        edge_label = f"Conditional edge from '{from_id}'"
+        entries = to if isinstance(to, list) else ([] if to is None else [to])
+        if not entries:
+            raise ValueError(f"{edge_label}: 'to' must list at least one target")
+        
+        evaluator = SecureConditionEvaluator()
+        route_targets: List[RouteTarget] = []
+        
+        for position, entry in enumerate(entries, start=1):
+            if isinstance(entry, str):
+                entry = {'target': entry}
+            if not isinstance(entry, dict):
+                raise ValueError(f"{edge_label}, target #{position}: expected an executor id or an object with 'target'")
+            
+            target_id = entry.get('target')
+            if not isinstance(target_id, str) or not target_id.strip():
+                raise ValueError(f"{edge_label}, target #{position}: it has no 'target' executor id")
+            target_label = f"{edge_label} to '{target_id}'"
+            
+            unknown_keys = sorted(str(k) for k in entry if k not in CONDITIONAL_TARGET_KEYS)
+            if unknown_keys:
+                raise ValueError(
+                    f"{target_label}: unknown key(s) {unknown_keys}; "
+                    f"a target accepts only {list(CONDITIONAL_TARGET_KEYS)}"
+                )
+            
+            condition = entry.get('condition')
+            if condition is not None and not isinstance(condition, str):
+                raise ValueError(f"{target_label}: 'condition' must be a string")
+            condition = condition.strip() if condition is not None else None
+            
+            is_default = condition is not None and condition.lower() == 'default'
+            parsed_condition = None
+            if condition is None:
+                if first_match:
+                    raise ValueError(
+                        f"{target_label}: a 'conditional' edge needs a 'condition' (or 'default') on every target"
+                    )
+            elif not is_default:
+                parse_error = None
+                try:
+                    parsed_condition = evaluator.parse_condition_string(condition)
+                except Exception as e:
+                    parse_error = str(e)
+                if parse_error is None:
+                    parse_error = self._invalid_regex_in(parsed_condition)
+                if parse_error is not None:
+                    raise ValueError(f"{target_label}: invalid condition '{condition}': {parse_error}")
+            
+            route_targets.append(RouteTarget(target_id=target_id, condition=parsed_condition, is_default=is_default))
+        
+        defaults = [t.target_id for t in route_targets if t.is_default]
+        if len(defaults) > 1:
+            raise ValueError(f"{edge_label}: more than one default target {defaults}; an edge has at most one")
+        
+        seen = set()
+        for target in route_targets:
+            if target.target_id in seen:
+                raise ValueError(f"{edge_label}: target '{target.target_id}' is listed more than once")
+            seen.add(target.target_id)
+        
+        return route_targets
+    
+    def _add_conditional_edges(
+        self,
+        builder: WorkflowBuilder,
+        executor_factories: Dict[str, Any],
+        executor_instances: Dict[str, Any],
+        edge_def: Dict[str, Any]
+    ) -> None:
+        """
+        Add a conditional edge: from -> [{target, condition}, ...].
+        
+        An internal router executor sits between the source and the targets. It sends each
+        target the items that meet its condition, or an empty not-routed batch so that a
+        join after the branches still fires.
+        """
+        from_id = edge_def.get('from')
+        if not isinstance(from_id, str) or not from_id:
+            raise ValueError(
+                f"Conditional edge: 'from' must be a single executor id, got {from_id!r}"
+            )
+        
+        edge_type = edge_def.get('type', 'sequential')
+        first_match = edge_type not in ('conditional_parallel', 'parallel')
+        route_targets = self._parse_conditional_targets(from_id, edge_def.get('to'), first_match)
+        
+        if from_id not in executor_factories:
+            logger.warning(f"Conditional edge references unknown source executor, might be a disabled executor: {from_id}")
+            return
+        
+        available_targets = []
+        for target in route_targets:
+            if target.target_id not in executor_factories:
+                logger.warning(
+                    f"Conditional edge from '{from_id}' references unknown target executor, "
+                    f"might be a disabled executor: {target.target_id}"
+                )
+                continue
+            available_targets.append(target)
+        
+        if not available_targets:
+            logger.warning(f"Conditional edge from '{from_id}' has no target in the pipeline, skipping")
+            return
+        
+        router_id = router_id_for(from_id)
+        if router_id in executor_instances:
+            raise ValueError(
+                f"Conditional edge from '{from_id}': there is more than one conditional edge from this "
+                "executor; list all its targets in a single edge"
+            )
+        
+        def get_instance(executor_id: str) -> Any:
+            if executor_instances.get(executor_id) is None:
+                executor_instances[executor_id] = executor_factories[executor_id]()
+            return executor_instances[executor_id]
+        
+        from_executor_instance = get_instance(from_id)
+        target_instances = [get_instance(t.target_id) for t in available_targets]
+        router = ConditionalRouter(from_id, available_targets, first_match=first_match)
+        executor_instances[router_id] = router
+        
+        builder.add_edge(source=from_executor_instance, target=router)
+        # One single edge per target, not a fan-out group: the router sends targeted messages and the
+        # engine delivers the targeted messages of one fan-out group one after the other, so the
+        # branches would run in series. Each single edge only takes the messages addressed to its
+        # target and drops the others.
+        for target_instance in target_instances:
+            builder.add_edge(source=router, target=target_instance)
+        
+        logger.debug(
+            f"Added conditional edge ({'first match' if first_match else 'every match'}): "
+            f"{from_id} -> {[t.target_id for t in available_targets]}"
+        )
     
     
     def get_pipeline_names(self) -> List[str]:

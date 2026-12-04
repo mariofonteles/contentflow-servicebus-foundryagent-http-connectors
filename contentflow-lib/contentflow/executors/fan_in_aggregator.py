@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, List, Optional, Union
 from agent_framework import WorkflowContext, handler
 
 from ..models import Content
-from .base import BaseExecutor
+from .base import BaseExecutor, NotRoutedBatch
 
 logger = logging.getLogger("contentflow.executors.fan_in_aggregator")
 
@@ -26,10 +26,14 @@ class FanInAggregator(BaseExecutor):
     content items based on canonical id of content.
     
     This executor provides a specific handler for fan-in edges in a workflow
-    that accepts a list of content items or list of list of content items.
+    that accepts, from each incoming branch, a content item or a list of
+    content items (branches can send different shapes).
     
     The results from all incoming branches are merged into a single list
-    of content items, merging content fields based on content ID.
+    of content items, merging content fields based on content ID. A branch
+    that was not routed any items by a conditional edge sends an empty
+    not-routed batch, which is ignored; when every branch sent one, the
+    aggregator forwards a not-routed batch.
     
     Configuration:
         No special configuration is required for this executor.
@@ -67,18 +71,19 @@ class FanInAggregator(BaseExecutor):
     @handler
     async def handle_multiple_edge_input(
         self,
-        input: Union[List[Content], List[List[Content]]],
+        input: List[Union[Content, List[Content]]],
         ctx: WorkflowContext[Union[Content, List[Content]], Union[Content, List[Content]]]
     ) -> Union[Content, List[Content]]:
         """
-        Process a list of content items or list of list of content items.
+        Process the messages of the incoming branches: one content item or one
+        list of content items from each branch.
         
         This method aggregates content items from multiple branches,
         merging them based on their canonical IDs according to the
         specified duplicate field merge strategy.
         
         Args:
-            input: The list of content items or list of list of content items to process
+            input: The message of each incoming branch, a content item or a list of content items
             ctx: The workflow execution context providing access to:
                 - Shared state
                 - Message passing capabilities
@@ -95,6 +100,13 @@ class FanInAggregator(BaseExecutor):
             
             # Yield the original input as output of this executor
             await ctx.yield_output(input)
+            return
+        
+        # Every branch was routed nothing: there is nothing to aggregate, tell the next step
+        if input and all(isinstance(branch, NotRoutedBatch) for branch in input):
+            not_routed = NotRoutedBatch()
+            await ctx.send_message(not_routed)
+            await ctx.yield_output(not_routed)
             return
         
         start_time = datetime.now()
@@ -145,7 +157,7 @@ class FanInAggregator(BaseExecutor):
             
     async def _merge_content_batches(
         self,
-        input: Union[Content, List[Content], List[List[Content]]]
+        input: Union[Content, List[Content], List[Union[Content, List[Content]]]]
     ) -> Union[Content, List[Content]]:
         """
         Merge content batches.
@@ -155,9 +167,11 @@ class FanInAggregator(BaseExecutor):
         of a field based on it's name is kept.
         
         Args:
-            input: A single content item, a list of content items or a list of
-                list of content items to merge. A single content item is
-                aggregated like a list with one item.
+            input: A single content item, a list of content items, or one entry
+                per incoming branch where each entry is a content item or a list
+                of content items (a mix is accepted). A single content item is
+                aggregated like a list with one item; not-routed batches are
+                ignored.
         
         Returns:
             The merged content item or list of content items
@@ -168,14 +182,13 @@ class FanInAggregator(BaseExecutor):
             input = [input]
         
         content_items: List[Content] = []
-        # Process input if it's a list of lists
-        if all(isinstance(item, list) for item in input):
-            # the input is List[List[Content]]
-            for content_list in input:
-                content_items.extend(content_list)
-        else:
-            # the input is List[Content]
-            content_items = input  # type: ignore
+        for entry in input:
+            if isinstance(entry, list):
+                # a branch sent a list of content items (empty for a not-routed batch)
+                content_items.extend(entry)
+            else:
+                # a branch sent a single content item, or the input is a list of content items
+                content_items.append(entry)
         
         # Aggregate contents by canonical ID
         aggregated_contents: Dict[str, Content] = {}

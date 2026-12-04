@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import yaml
 
+from contentflow.executors.base import NotRoutedBatch
 from contentflow.executors.fan_in_aggregator import FanInAggregator
 from contentflow.models import Content, ContentIdentifier
 from contentflow.pipeline import PipelineExecutor, PipelineStatus
@@ -137,6 +138,73 @@ async def test_disabled_aggregator_sends_a_single_item_unchanged():
 
 
 # ---------------------------------------------------------------------------
+# Mixed shapes and not-routed batches from conditional branches
+# ---------------------------------------------------------------------------
+
+
+def _not_routed():
+    return NotRoutedBatch()
+
+
+async def test_branches_that_send_a_single_item_and_a_list_are_merged(aggregator):
+    branches = [
+        _make_content("evt-1", {"a": 1}),
+        [_make_content("evt-1", {"b": 2}), _make_content("evt-2", {"c": 3})],
+    ]
+
+    ctx = await _deliver(aggregator, branches)
+
+    sent = _sent(ctx)
+    assert _ids(sent) == ["evt-1", "evt-2"]
+    assert sent[0].data == {"a": 1, "b": 2}
+    assert sent[1].data == {"c": 3}
+
+
+async def test_not_routed_batches_are_ignored_when_merging(aggregator):
+    branches = [
+        _not_routed(),
+        [_make_content("evt-1", {"a": 1})],
+        _not_routed(),
+        [_make_content("evt-2", {"b": 2})],
+    ]
+
+    ctx = await _deliver(aggregator, branches)
+
+    sent = _sent(ctx)
+    assert not isinstance(sent, NotRoutedBatch)
+    assert _ids(sent) == ["evt-1", "evt-2"]
+
+
+async def test_not_routed_batch_next_to_a_single_item_is_ignored(aggregator):
+    ctx = await _deliver(aggregator, [_make_content("evt-1"), _not_routed()])
+
+    sent = _sent(ctx)
+    assert _ids(sent) == ["evt-1"]
+
+
+async def test_aggregator_forwards_a_not_routed_batch_when_every_input_is_not_routed(aggregator):
+    ctx = await _deliver(aggregator, [_not_routed(), _not_routed(), _not_routed()])
+
+    sent = _sent(ctx)
+    assert isinstance(sent, NotRoutedBatch) and len(sent) == 0
+
+
+async def test_ordinary_empty_lists_are_not_treated_as_not_routed(aggregator):
+    ctx = await _deliver(aggregator, [[], []])
+
+    sent = _sent(ctx)
+    assert sent == [] and not isinstance(sent, NotRoutedBatch)
+
+
+async def test_not_routed_batch_sent_straight_to_the_aggregator_is_forwarded_unchanged(aggregator):
+    marker = _not_routed()
+
+    ctx = await _deliver(aggregator, marker)
+
+    assert _sent(ctx) is marker
+
+
+# ---------------------------------------------------------------------------
 # In-process pipeline: start -> (a, b) -> join -> fan_in_aggregator
 # ---------------------------------------------------------------------------
 
@@ -172,3 +240,49 @@ async def test_pipeline_join_of_single_item_branches_runs_and_aggregates(tmp_pat
     assert isinstance(result.content, list)
     assert _ids(result.content) == ["evt-1"]
     assert result.content[0].data == {"category": "phishing"}
+
+
+MIXED_SHAPES_PIPELINE = {
+    "name": "fan_in_mixed_shapes",
+    "executors": [
+        {"id": "start", "type": "pass_through"},
+        {"id": "plain", "type": "pass_through"},
+        {"id": "route_b", "type": "pass_through"},
+        {"id": "route_c", "type": "pass_through"},
+        {"id": "merge", "type": "fan_in_aggregator", "settings": {"fail_pipeline_on_error": True}},
+    ],
+    "edges": [
+        # a single Content goes to "plain"; the conditional edge sends lists, or a not-routed batch
+        {"from": "start", "to": "plain"},
+        {
+            "from": "start",
+            "to": [
+                {"target": "route_b", "condition": "data.category == 'B'"},
+                {"target": "route_c", "condition": "default"},
+            ],
+            "type": "conditional",
+        },
+        {"from": ["plain", "route_b", "route_c"], "to": "merge", "type": "join"},
+    ],
+}
+
+
+@pytest.mark.parametrize("category, routed_to", [("B", "route_b"), ("X", "route_c")])
+async def test_pipeline_join_accepts_a_single_item_branch_next_to_routed_branches(category, routed_to):
+    item = _make_content("evt-1", {"category": category})
+
+    executor = PipelineExecutor.from_pipeline_definition_dict(MIXED_SHAPES_PIPELINE)
+    result = await executor.execute(item)
+
+    assert result.status == PipelineStatus.COMPLETED, result.error
+    assert isinstance(result.content, list)
+    assert _ids(result.content) == ["evt-1"]
+    joins = [e for e in result.events if e.event_type == "executor_invoked" and e.executor_id == "merge"]
+    assert len(joins) == 1
+    # the branch that got nothing passed a not-routed batch down to the join
+    not_routed = [
+        e for e in result.events
+        if e.event_type == "executor_invoked" and e.executor_id in ("route_b", "route_c")
+        and isinstance(e.data, NotRoutedBatch)
+    ]
+    assert len(not_routed) == 1 and not_routed[0].executor_id != routed_to

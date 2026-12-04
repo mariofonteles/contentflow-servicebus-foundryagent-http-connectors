@@ -34,6 +34,17 @@ from app.settings import WorkerSettings
 logger = logging.getLogger("contentflow.worker.processing_worker")
 
 
+def _starts_conditional_edge(pipeline_def: dict, executor_id: str) -> bool:
+    """Whether an edge that starts at the executor lists target objects (a conditional edge)."""
+    for edge in pipeline_def.get('edges') or []:
+        if edge.get('from') != executor_id:
+            continue
+        to = edge.get('to')
+        if any(isinstance(target, dict) for target in (to if isinstance(to, list) else [to])):
+            return True
+    return False
+
+
 class ContentProcessingWorker:
     """
     Worker process for executing content processing tasks.
@@ -326,11 +337,26 @@ class ContentProcessingWorker:
             executor_id: ID of executor to exclude
             
         Returns:
-            Modified configuration with executor removed
+            Modified configuration with executor removed. An executor that starts a
+            conditional edge is kept as a pass-through step with its edges instead:
+            removing the edge would drop the routing conditions (a single target
+            would then receive every item, several would leave the graph disconnected).
         """
         try:
             # Get pipeline definition
             pipeline_def = config.get('pipeline', config)
+            
+            if _starts_conditional_edge(pipeline_def, executor_id):
+                pipeline_def['executors'] = [
+                    {'id': executor_id, 'type': 'pass_through', 'settings': {}}
+                    if ex.get('id') == executor_id else ex
+                    for ex in pipeline_def.get('executors', [])
+                ]
+                logger.info(
+                    f"{self.name} replaced executor {executor_id} with a pass_through step "
+                    "to keep its conditional edge"
+                )
+                return config
             
             # Remove executor from executors list
             if 'executors' in pipeline_def:
