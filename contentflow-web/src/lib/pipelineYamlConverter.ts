@@ -1,4 +1,4 @@
-import { Node, Edge } from "reactflow";
+import { Node, Edge, MarkerType } from "reactflow";
 import yaml from "js-yaml";
 import type { ExecutorWithUI } from "./executorUiMapper";
 import { pipeline } from "stream";
@@ -22,6 +22,7 @@ export interface PipelineYamlFormat {
       wait_strategy?: "all" | "any";
       description?: string;
     }>;
+    execution_sequence?: string[];
   };
 }
 
@@ -174,7 +175,7 @@ export function yamlToNodes(
     const { pipeline } = data;
 
     // Convert executors to nodes
-    const nodes: Node[] = (pipeline.executors || []).map((executor) => {
+    const nodes: Node[] = (pipeline.executors || []).map((executor, executorIndex) => {
       // Find the executor type from the catalog
       const executorType = executorTypes.find((et) => et.id === executor.type);
 
@@ -216,7 +217,8 @@ export function yamlToNodes(
       return {
         id: executor.id,
         type: getNodeType(executorType),
-        position: executor.position || { x: 0, y: 0 },
+        // Executors without a saved position get a deterministic single-column layout
+        position: executor.position || { x: 250, y: executorIndex * 150 },
         data: nodeData,
       };
     });
@@ -282,6 +284,33 @@ export function yamlToNodes(
         }
       }
     });
+
+    // No explicit edges: connect consecutive executors of execution_sequence
+    if (
+      (!pipeline.edges || pipeline.edges.length === 0) &&
+      Array.isArray(pipeline.execution_sequence)
+    ) {
+      const sequence = pipeline.execution_sequence;
+      for (let index = 0; index < sequence.length - 1; index++) {
+        const from = sequence[index];
+        const to = sequence[index + 1];
+        if (typeof from !== "string" || typeof to !== "string") continue;
+
+        const edgeKey = `${from}->${to}`;
+        if (!edgeMap.has(edgeKey)) {
+          edges.push({
+            id: `${from}-${to}-${index}`,
+            source: from,
+            target: to,
+            type: "default",
+            animated: true,
+            markerEnd: { type: MarkerType.ArrowClosed },
+            style: { stroke: "hsl(var(--secondary))", strokeWidth: 2 },
+          });
+          edgeMap.set(edgeKey, true);
+        }
+      }
+    }
 
     return {
       nodes,

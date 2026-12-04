@@ -636,7 +636,27 @@ export const PipelineBuilder = () => {
   };
 
   const loadPipeline = (pipeline: Pipeline) => {
-    setNodes(pipeline.nodes.map(node => {
+    // Pipelines saved without a canvas (for example created through the API with only
+    // YAML) have no stored nodes: build the canvas from the YAML instead.
+    let pipelineNodes: Node[] = Array.isArray(pipeline.nodes) ? pipeline.nodes : [];
+    let pipelineEdges: Edge[] = pipeline.edges ?? [];
+    let conversionFailed = false;
+
+    if (pipelineNodes.length === 0 && typeof pipeline.yaml === "string" && pipeline.yaml.trim() !== "") {
+      try {
+        const converted = yamlToNodes(pipeline.yaml, executorTypes);
+        pipelineNodes = converted.nodes;
+        pipelineEdges = converted.edges;
+      } catch (error) {
+        console.error("Failed to build the canvas from pipeline YAML:", error);
+        toast.error(error instanceof Error ? error.message : "Failed to build the canvas from pipeline YAML");
+        pipelineNodes = [];
+        pipelineEdges = [];
+        conversionFailed = true;
+      }
+    }
+
+    setNodes(pipelineNodes.map(node => {
       // Re-hydrate executor with full details from catalog
       const fullExecutor = executorTypes.find(et => et.id === node.data.executor?.id);
       
@@ -654,7 +674,7 @@ export const PipelineBuilder = () => {
         },
       };
     }));
-    setEdges(pipeline.edges);
+    setEdges(pipelineEdges);
     setSelectedEdges([]);
     setCurrentPipeline(pipeline);
     setHasUnsavedChanges(false);
@@ -664,7 +684,9 @@ export const PipelineBuilder = () => {
     newUrl.searchParams.set('pipeline', pipeline.id);
     window.history.pushState({}, '', newUrl.toString());
     
-    toast.success(`Loaded: ${pipeline.name}`);
+    if (!conversionFailed) {
+      toast.success(`Loaded: ${pipeline.name}`);
+    }
     // Check if this pipeline has executions
     checkPipelineExecutions();
   };
