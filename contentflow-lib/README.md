@@ -169,6 +169,7 @@ ContentFlow includes **40+ pre-built executors** organized in `executor_catalog.
 - `keyword_extractor_executor` - Extract keywords
 - `table_row_splitter_executor` - Convert table rows to documents
 - `field_mapper_executor` - Transform field mappings
+- `template_renderer` - Render text or HTML documents from content fields in a sandbox (escaping protects HTML text and quoted attributes, not `href`/`src` URLs, scripts, or styles)
 
 **Routing & Control:**
 - `parallel_executor` - Execute multiple paths concurrently
