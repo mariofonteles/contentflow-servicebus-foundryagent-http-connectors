@@ -1,0 +1,70 @@
+# Foundry Agent Configuration
+#
+# Demonstrates invoking a versioned Microsoft Foundry prompt agent from a pipeline.
+# The agent (instructions, model, output format) is defined in agents/content-triage.yaml and
+# published with infra/scripts/publish_foundry_agents.py; this step only selects it by name and
+# version, sends content fields as delimited data, and stores the validated JSON result.
+#
+# Expected input: content items with data.report.title and data.report.text.
+
+pipelines:
+  - name: incident_triage_pipeline
+    description: Triage incident reports with a versioned Foundry prompt agent.
+    executors:
+      - id: triage
+        type: foundry_agent # refers to the id in executor_catalog.yaml
+        settings:
+          # Foundry project endpoint, from the environment. Authentication uses the default Azure
+          # credential (Azure CLI login locally, managed identity in Azure); no key is used.
+          project_endpoint: "${FOUNDRY_PROJECT_ENDPOINT}"
+
+          agent_name: "content-triage"
+          # Pin the version printed by the publishing script ("published content-triage version N").
+          # Without a version the service uses its latest released version and one warning is logged.
+          agent_version: "1"
+
+          # Optional fixed text placed before the data (not instructions: those live in the agent).
+          prompt: "Triage the incident report in the data blocks."
+
+          # Content fields sent to the agent: label -> path in content.data.
+          # Each field becomes a block: <data name="label"> ...value as JSON... </data>
+          input_fields:
+            title: report.title
+            description: report.text
+
+          # The output must match this schema. It mirrors the agent's output_schema and adds length
+          # limits, which strict structured outputs do not support in the agent definition. Invalid
+          # output is retried max_output_retries times, then the item fails; it is never stored.
+          output_schema:
+            type: object
+            properties:
+              severity:
+                type: string
+                enum: [low, medium, high, critical]
+              category:
+                type: string
+                minLength: 1
+                maxLength: 40
+              rationale:
+                type: string
+                maxLength: 600
+            required: [severity, category, rationale]
+            additionalProperties: false
+
+          output_field: "triage"        # validated result
+          metadata_field: "triage_run"  # status, response_id, agent version, tokens, elapsed_ms, attempts, error
+
+          max_output_retries: 1
+          timeout_seconds: 120          # one request
+          max_retries: 3                # throttling, server errors, timeouts, connection errors
+          timeout_secs: 600             # per-item budget including retries
+          max_concurrent: 3
+
+          # Default: a failed item raises and the step fails. Set to true to record the failure in
+          # triage_run (status "failed") and continue with the other items.
+          continue_on_error: false
+
+      - id: pass_through
+        type: pass_through # refers to the id in executor_catalog.yaml
+
+    execution_sequence: [triage, pass_through]
