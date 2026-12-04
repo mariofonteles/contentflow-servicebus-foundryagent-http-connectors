@@ -58,6 +58,10 @@ class ContentProcessingTask(BaseModel):
     # Executor tracking
     executed_input_executor: Optional[str] = Field(default=None, description="ID of input executor already executed")
     
+    # Idempotent intake: claims taken by the source worker for the content's input keys
+    idempotency_record_ids: List[str] = Field(default_factory=list, description="Idempotency claims to complete or release when the run ends")
+    idempotency_retention_seconds: Optional[int] = Field(default=None, description="How long completed keys are remembered")
+    
     # Metadata
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     retry_count: int = Field(default=0, description="Number of retry attempts")

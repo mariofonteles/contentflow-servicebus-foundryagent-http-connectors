@@ -34,6 +34,7 @@ The worker engine consists of two types of worker processes:
 ### 1. Content Processing Workers
 - Listen to the Azure Storage Queue for processing tasks
 - Execute ContentFlow pipelines on content items (excluding already-executed input executors)
+- Run each task once: the task's message stays invisible while it runs, and a task whose execution already completed is removed without running
 - Report execution status to Cosmos DB
 - Handle task retries and error recovery
 
@@ -41,6 +42,7 @@ The worker engine consists of two types of worker processes:
 - Poll Cosmos DB for enabled pipelines associated with vaults
 - Parse pipeline configuration to identify input executors
 - Execute input executors to discover content from sources
+- Claim the idempotency keys of inputs that return them (Service Bus messages), so each key is processed once per pipeline; duplicates start no execution
 - Create processing tasks for discovered content items
 - Queue tasks for processing workers
 
@@ -108,6 +110,7 @@ COSMOS_DB_CONTAINER_VAULT_EXECUTIONS=vault_executions
 COSMOS_DB_CONTAINER_VAULTS=vaults
 COSMOS_DB_CONTAINER_LOCKS=vault_exec_locks
 COSMOS_DB_CONTAINER_CRAWL_CHECKPOINTS=vault_crawl_checkpoints
+COSMOS_DB_CONTAINER_IDEMPOTENCY=content_idempotency
 
 # Azure Blob Storage
 BLOB_STORAGE_ACCOUNT_NAME=your-storage-account
@@ -244,6 +247,7 @@ Executes a pipeline on a content item.
 4. **Content Discovery**:
    - Parse pipeline YAML to find input executor
    - Execute input executor to discover content
+   - Claim the idempotency key of each item when the input executor returns one (Service Bus input: the message ID, or `idempotency_key_fields`); items whose key is completed, or in progress in another run, are settled as duplicates
    - Create ContentProcessingTask for each discovered content item
    - Mark the input executor as already executed (`executed_input_executor` field)
    - Send tasks to queue
@@ -267,10 +271,12 @@ executors:
 ### Processing Worker Workflow
 1. Poll queue for ContentProcessingTask messages
 2. For each task:
+   - Renew the message's visibility, and skip it when another worker received it meanwhile
+   - Remove it without running when its execution already completed
    - Load pipeline configuration
    - Exclude the already-executed input executor
-   - Execute remaining pipeline on content
-   - Update execution status
+   - Execute remaining pipeline on content, renewing the message's visibility while it runs
+   - Update execution status, and complete (or, when the run failed, release) the idempotency claims of its input keys
    - Delete message on success
 
 ## Sending Tasks to the Queue
@@ -370,7 +376,8 @@ Workers log to:
 
 - **Task Failures**: Tasks are retried up to `max_retries` times
 - **Worker Crashes**: Engine automatically restarts crashed workers
-- **Queue Visibility**: Failed tasks become visible again after timeout
+- **Queue Visibility**: Failed tasks become visible again after timeout; a running task's visibility is renewed, so it is not run twice
+- **Duplicate Inputs**: Inputs that return idempotency keys (Service Bus) are processed once per key and pipeline; claims are stored in the `content_idempotency` container
 - **Execution Tracking**: All execution status updates are recorded in Cosmos DB
 
 ## Performance Tuning

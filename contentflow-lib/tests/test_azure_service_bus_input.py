@@ -1197,3 +1197,97 @@ async def test_checks_ac09_no_keys_in_description_or_logs(caplog, schema, body, 
     assert _KEY not in caplog.text
     for record in caplog.records:
         assert _KEY not in record.getMessage()
+
+
+# ---------------------------------------------------------------------------
+# Idempotent intake: the key of each message
+# ---------------------------------------------------------------------------
+
+async def test_idempotency_key_defaults_to_the_message_id():
+    """Without key fields, the key is the message ID (or the sequence-number id when there is none)."""
+    with_id = _json_message({"x": 1}, message_id="m-1")
+    without_id = _json_message({"x": 2}, message_id=None, sequence_number=9)
+    receiver = _make_receiver([[with_id, without_id], []])
+    executor = _make_executor(receiver, batch_size=2)
+
+    first, second = (await _crawl_all(executor))[0]
+
+    assert executor.idempotency_key(first) == "message:m-1"
+    assert executor.idempotency_key(second) == "message:sb-9"
+    assert first.data["service_bus"]["idempotency_key"] == "message:m-1"
+    assert executor.idempotency_lease_seconds == 3600
+    assert executor.idempotency_retention_seconds == 604800
+
+
+async def test_idempotency_key_fields_form_a_business_key():
+    """Messages with new message IDs but the same key field values share a key; other values do not."""
+    event = {"event": {"id": "E-1", "last_modified": "2026-01-01T00:00:00Z"}, "note": "first"}
+    resent = {"event": {"id": "E-1", "last_modified": "2026-01-01T00:00:00Z"}, "note": "second"}
+    changed = {"event": {"id": "E-1", "last_modified": "2026-01-02T00:00:00Z"}, "note": "third"}
+    messages = [_json_message(event, message_id="a"), _json_message(resent, message_id="b"),
+                _json_message(changed, message_id="c")]
+    receiver = _make_receiver([messages, []])
+    executor = _make_executor(
+        receiver, batch_size=3, idempotency_key_fields="event.id, event.last_modified",
+        idempotency_lease_seconds=120, idempotency_retention_seconds=86400,
+    )
+
+    first, second, third = (await _crawl_all(executor))[0]
+
+    assert executor.idempotency_key(first) == executor.idempotency_key(second)
+    assert executor.idempotency_key(first) == 'fields:["E-1","2026-01-01T00:00:00Z"]'
+    assert executor.idempotency_key(third) != executor.idempotency_key(first)
+    assert (executor.idempotency_lease_seconds, executor.idempotency_retention_seconds) == (120, 86400)
+
+
+async def test_message_without_an_idempotency_key_field_is_dead_lettered():
+    """A missing or empty key field fails the content checks, naming the path only."""
+    message = _json_message({"event": {"id": "", "note": _SENTINEL}}, message_id="k1")
+
+    receiver, _, yielded = await _crawl_with([message], idempotency_key_fields=["event.id"])
+
+    assert yielded == []
+    kwargs = _dead_letter_call(receiver).kwargs
+    assert kwargs["reason"] == "ContentValidationFailed"
+    assert "idempotency key field: event.id" in kwargs["error_description"]
+    assert _SENTINEL not in kwargs["error_description"]
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"idempotency_key_fields": ["event..id"]},
+        {"idempotency_key_fields": 5},
+        {"idempotency_lease_seconds": 0},
+        {"idempotency_retention_seconds": -1},
+        {"idempotency_lease_seconds": "soon"},
+        {"idempotency_retention_seconds": 1.5},
+        {"idempotency_lease_seconds": True},
+    ],
+)
+async def test_invalid_idempotency_settings_fail_init(settings):
+    with pytest.raises(ValueError):
+        _make_executor(_make_receiver(), **settings)
+
+
+async def test_other_inputs_return_no_idempotency_key():
+    """The base input executor returns no key, so other inputs keep their behavior."""
+    from contentflow.executors.input_executor import InputExecutor
+    from contentflow.models import Content, ContentIdentifier
+
+    content = Content(id=ContentIdentifier(canonical_id="c", unique_id="c"), data={})
+    assert InputExecutor.idempotency_key(None, content) is None
+
+
+async def test_catalog_declares_idempotency_settings():
+    info = ExecutorRegistry.load_default_catalog().get_executor_info("azure_service_bus_input")
+    fields = info.settings_schema["idempotency_key_fields"]
+    lease = info.settings_schema["idempotency_lease_seconds"]
+    retention = info.settings_schema["idempotency_retention_seconds"]
+
+    assert fields.type == "array" and fields.default is None
+    assert (lease.type, lease.default) == ("integer", 3600)
+    assert (retention.type, retention.default) == ("integer", 604800)
+    executor = _make_executor(_make_receiver())
+    assert executor.idempotency_lease_seconds == lease.default
+    assert executor.idempotency_retention_seconds == retention.default

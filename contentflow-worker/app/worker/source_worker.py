@@ -6,6 +6,7 @@ This module implements the InputSourceWorker that:
 - Polls Cosmos DB for pipelines associated with vaults
 - Uses distributed locking to prevent concurrent execution by multiple workers
 - Identifies and executes input executors from enabled pipelines
+- Claims the idempotency keys of inputs that return them, so each key is processed once per pipeline
 - Creates content processing tasks for discovered content
 - Sends tasks to the processing queue
 """
@@ -37,6 +38,7 @@ from contentflow.models import Content
 from contentflow.executors import ExecutorRegistry
 from contentflow.utils import get_azure_credential, make_safe_json
 
+from app.idempotency import IdempotencyStore, keyed_items
 from app.models import ContentProcessingTask, TaskPriority
 from app.queue_client import TaskQueueClient
 from app.settings import WorkerSettings
@@ -93,6 +95,9 @@ class InputSourceWorker:
         
         # Input executor of the crawl in progress (used for acknowledge/end-crawl hooks)
         self._active_input_executor: Optional[InputExecutor] = None
+        
+        # Claim store for inputs that return idempotency keys (created on first use)
+        self._idempotency: Optional[IdempotencyStore] = None
         
         # Track polling intervals per pipeline
         # Key: pipeline_id, Value: polling_interval_seconds
@@ -469,17 +474,35 @@ class InputSourceWorker:
                     if len(content_items) == 0:
                         continue
                     
-                    # Create processing tasks for each content item
+                    # Create processing tasks for each content item. Items whose idempotency key is completed,
+                    # or claimed by a run in progress, are duplicates: they start no execution but are settled
+                    # with the batch; the claims of the others are released when the hand-off fails.
                     task_error: Optional[Exception] = None
+                    execution_id = self._create_execution_id()
+                    claims: List[str] = []
                     try:
-                        self._create_processing_task(pipeline, content_items, executor_id)
-                        logger.debug(f"{self.name}: queued processing task for content with {len(content_items)} items")
-                        
-                        tasks_created += 1
+                        to_process, claims, duplicates = self._claim_items(pipeline_id, content_items, execution_id)
+                        if duplicates:
+                            logger.info(
+                                f"{self.name}: skipped {len(duplicates)} duplicate item(s) of pipeline {pipeline_name} "
+                                "(already processed, or in progress in another run)"
+                            )
+                            self._create_duplicates_skipped_execution_record(pipeline_id, pipeline_name, duplicates)
+                        if to_process:
+                            self._create_processing_task(
+                                pipeline, to_process, executor_id,
+                                execution_id=execution_id,
+                                idempotency_record_ids=claims,
+                                idempotency_retention_seconds=self._retention_seconds(),
+                            )
+                            logger.debug(f"{self.name}: queued processing task for content with {len(to_process)} items")
+                            
+                            tasks_created += 1
                     except Exception as e:
                         logger.error(f"{self.name}: failed to create processing task: {e}")
                         logger.exception(e)
                         task_error = e
+                        self._release_claims(claims, execution_id)
                     
                     await self._acknowledge_batch(content_items, task_error)
                         
@@ -528,6 +551,53 @@ class InputSourceWorker:
         except Exception as e:
             logger.error(f"{self.name}: end_crawl hook failed: {e}")
             logger.exception(e)
+    
+    def _idempotency_store(self) -> IdempotencyStore:
+        if self._idempotency is None:
+            self._idempotency = IdempotencyStore.from_settings(self.cosmos_client, self.settings, self.name)
+        return self._idempotency
+    
+    def _retention_seconds(self) -> Optional[int]:
+        executor = self._active_input_executor
+        return getattr(executor, "idempotency_retention_seconds", None) if executor is not None else None
+    
+    def _claim_items(self, pipeline_id: str, items: List[Content], execution_id: str):
+        """
+        Claim the idempotency keys of a batch for an execution.
+        
+        Returns (items to process, claim record ids, duplicate items). Items without a key (inputs that do not
+        return one) are processed as before, without any store access. On a store error the claims taken so
+        far are released and the error is raised, so the batch is handed back to its source.
+        """
+        executor = self._active_input_executor
+        keyed = keyed_items(executor, items) if executor is not None else [(item, None) for item in items]
+        if all(key is None for _, key in keyed):
+            return list(items), [], []
+        
+        store = self._idempotency_store()
+        lease = getattr(executor, "idempotency_lease_seconds", InputExecutor.idempotency_lease_seconds)
+        to_process: List[Content] = []
+        claims: List[str] = []
+        duplicates: List[Content] = []
+        try:
+            for item, key in keyed:
+                if key is None:
+                    to_process.append(item)
+                    continue
+                claim = store.claim(pipeline_id, key, execution_id, lease)
+                if claim is None:
+                    duplicates.append(item)
+                else:
+                    claims.append(claim)
+                    to_process.append(item)
+        except Exception:
+            store.release(claims, execution_id)
+            raise
+        return to_process, claims, duplicates
+    
+    def _release_claims(self, claims: List[str], execution_id: str):
+        if claims:
+            self._idempotency_store().release(claims, execution_id)
     
     def _find_input_executor(self, pipeline: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Find the input executor in the pipeline configuration"""
@@ -643,11 +713,14 @@ class InputSourceWorker:
         self,
         pipeline: Dict[str, Any],
         content: List[Content],
-        executed_input_executor: str
+        executed_input_executor: str,
+        execution_id: Optional[str] = None,
+        idempotency_record_ids: Optional[List[str]] = None,
+        idempotency_retention_seconds: Optional[int] = None
     ):
         """Create and queue a content processing task"""
         # Create execution record in Cosmos DB
-        execution_id = self._create_execution_id()
+        execution_id = execution_id or self._create_execution_id()
         vault_id = self.pipeline_vaults.get(pipeline['id'], None)
         
         # Create processing task
@@ -660,6 +733,8 @@ class InputSourceWorker:
             execution_id=execution_id,
             content=content,
             executed_input_executor=executed_input_executor,  # Mark which executor was already run
+            idempotency_record_ids=list(idempotency_record_ids or []),
+            idempotency_retention_seconds=idempotency_retention_seconds,
             max_retries=self.settings.MAX_TASK_RETRIES
         )
         
@@ -756,6 +831,41 @@ class InputSourceWorker:
         except Exception as e:
             logger.error(f"{self.name} error creating no-content-discovered execution record: {e}")
             raise
+    
+    def _create_duplicates_skipped_execution_record(self, pipeline_id: str, pipeline_name: str, duplicates: List[Content]):
+        """Record skipped duplicates as a completed execution, so they are visible in the vault; errors are logged only."""
+        try:
+            execution_id = self._create_execution_id()
+            
+            database = self.cosmos_client.get_database_client(self.settings.COSMOS_DB_NAME)
+            container = database.get_container_client(self.settings.COSMOS_DB_CONTAINER_VAULT_EXECUTIONS)
+            
+            now = datetime.now(timezone.utc).isoformat()
+            execution = {
+                "id": execution_id,
+                "pipeline_id": pipeline_id,
+                "pipeline_name": pipeline_name,
+                "vault_id": self.pipeline_vaults.get(pipeline_id, None),
+                "status": "completed",
+                "status_message": f"Skipped {len(duplicates)} duplicate item(s): already processed, or in progress in another run",
+                "task_id": None,
+                "source_worker_id": self.name,
+                "error": None,
+                "content": [{"id": c.id.model_dump()} for c in duplicates],
+                "number_of_items": len(duplicates),
+                "created_at": now,
+                "created_by": self.name,
+                "updated_at": now,
+                "started_at": None,
+                "completed_at": now,
+                "executor_outputs": {},
+                "events": []
+            }
+            
+            container.create_item(execution)
+            logger.debug(f"{self.name} created duplicates-skipped execution record {execution_id}")
+        except Exception as e:
+            logger.error(f"{self.name} error creating duplicates-skipped execution record: {e}")
     
     def _create_failed_execution_record(self, pipeline_id: str, pipeline_name: str, error_message: str):
         """Create a failed execution record in Cosmos DB"""

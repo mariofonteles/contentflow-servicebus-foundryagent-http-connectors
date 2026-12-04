@@ -126,11 +126,12 @@ When the pipeline is the input of an enabled vault, the source worker receives m
 | Processing task queued | Message completed |
 | Creating or queuing the task fails, or the crawl ends before hand-off | Message abandoned; Service Bus redelivers it and dead-letters it after the queue's maximum delivery count |
 | Message cannot be mapped (invalid JSON when required, missing or disallowed blob reference, any other mapping error) | Message dead-lettered with reason `InvalidMessage` |
-| Message fails the optional content checks (`required_fields`, `json_schema`) | Message dead-lettered with reason `ContentValidationFailed` (abandoned when `dead_letter_invalid_messages` is `false`) |
+| Message fails the optional content checks (`required_fields`, `json_schema`, `idempotency_key_fields`) | Message dead-lettered with reason `ContentValidationFailed` (abandoned when `dead_letter_invalid_messages` is `false`) |
+| Message's idempotency key already completed, or claimed by a run still in progress | Message completed as a duplicate; no execution starts (the vault lists a completed execution that skipped it) |
 
 Use `batch_size: 1` (the default) so each message becomes its own execution.
 
-**Delivery is at-least-once.** If completing a message fails after the hand-off (lock lost, connection error), Service Bus redelivers it and it is processed again. Make consumers idempotent by message ID.
+**Each message is processed once.** Delivery is at-least-once (a completion that fails after the hand-off, a producer retry, the same event sent again), so the worker claims every message's idempotency key before the hand-off and processes each key once per pipeline. The key is the message ID; set `idempotency_key_fields` to dot paths in the JSON body (for example `["event.id", "event.last_modified"]`) to use a business key, which also catches the same event sent with a new message ID. A failed run releases its keys, so the event can be sent again; completed keys are remembered for `idempotency_retention_seconds` (7 days), and a run that never ends stops blocking its keys after `idempotency_lease_seconds` (1 hour). The claims live in the Cosmos DB container `content_idempotency` that the deployment creates. See [Delivery guarantee and processing each message once](../../../infra/README.md#delivery-guarantee-and-processing-each-message-once).
 
 **Duplicate detection (on by default).** Producers retry, so the same message can arrive more than once. The deployed queues are created with duplicate detection: Service Bus discards a message whose message ID was already seen within a time window (10 minutes by default). `SERVICE_BUS_DUPLICATE_DETECTION=false` turns it off (accepted values `true` or `false`). It has effect only when producers set the message ID to a business key (for example the event or incident identifier). Service Bus lets you set it only when a queue is created: queues that were created without it need `SERVICE_BUS_DUPLICATE_DETECTION=false` (or must be recreated, or new queue names used), because changing it on existing queues fails provisioning with error 40000. The Basic tier does not support it, and a longer window reduces throughput. See [Duplicate detection](../../../infra/README.md#duplicate-detection-on-by-default).
 
@@ -140,5 +141,6 @@ Use `batch_size: 1` (the default) so each message becomes its own execution.
 
 1. **Peek-lock receive**: a message is locked while ContentFlow hands it off, never deleted before the work is queued
 2. **Claim check**: large payloads stay in Blob Storage; the message carries a reference to an allowed storage account
-3. **Deterministic message IDs**: duplicate output messages can be detected by consumers (delivery is at-least-once), and the deployed queues discard repeated message IDs by default (duplicate detection)
-4. **Dead-letter queues**: monitor them for invalid, incomplete (`ContentValidationFailed`), or repeatedly failing messages
+3. **Deterministic message IDs**: a repeated run sends the same output message ID, so consumers and the deployed queues (duplicate detection) can discard it
+4. **Idempotent intake**: each input message, or each business key (`idempotency_key_fields`), is processed once per pipeline
+5. **Dead-letter queues**: monitor them for invalid, incomplete (`ContentValidationFailed`), or repeatedly failing messages

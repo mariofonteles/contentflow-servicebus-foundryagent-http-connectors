@@ -3,8 +3,10 @@ Content processing worker for executing pipeline tasks.
 
 This module implements the ContentProcessingWorker that:
 - Listens to the task queue for content processing tasks
-- Executes pipelines on content
+- Executes pipelines on content (each task once: a task received again while another worker runs it,
+  or after its execution completed, is not run again)
 - Reports execution status back to Cosmos DB
+- Completes or releases the idempotency claims of the task's input keys when the run ends
 """
 
 import asyncio
@@ -13,8 +15,10 @@ import logging
 import multiprocessing as mp
 import signal
 import sys
+import threading
 import time
 import traceback
+from contextlib import contextmanager
 from pathlib import Path
 from typing import List, Optional
 
@@ -27,6 +31,7 @@ from contentflow.models import Content, ContentIdentifier
 from contentflow.pipeline import PipelineResult
 from contentflow.utils import get_azure_credential, make_safe_json
 
+from app.idempotency import DEFAULT_RETENTION_SECONDS, IdempotencyStore
 from app.models import ContentProcessingTask
 from app.queue_client import TaskQueueClient
 from app.settings import WorkerSettings
@@ -69,6 +74,7 @@ class ContentProcessingWorker:
         self.credential: Optional[ChainedTokenCredential] = None
         self.queue_client: Optional[TaskQueueClient] = None
         self.cosmos_client: Optional[CosmosClient] = None
+        self._idempotency: Optional[IdempotencyStore] = None
         
         logger.info(f"Initialized {self.name}")
     
@@ -181,17 +187,31 @@ class ContentProcessingWorker:
             # Create task object
             task = ContentProcessingTask(**payload)
             
+            # The tasks of a batch run one after another, so a later one may have become visible again and been
+            # received by another worker: renew the message first, and leave it when it is no longer ours
+            if not self._renew_visibility(message):
+                logger.info(f"{self.name} task {task.task_id} is being handled by another worker; skipping it")
+                return
+            
+            # A task received again after its execution completed (for example after a lost delete) is not run twice
+            if self._execution_completed(task.execution_id):
+                logger.info(f"{self.name} execution {task.execution_id} already completed; removing task {task.task_id}")
+                self.queue_client.delete_message(message)
+                return
+            
             # Check retry count
             if task.retry_count >= task.max_retries:
                 logger.error(f"{self.name} task {task.task_id} exceeded max retries")
                 self._update_execution_status(execution_id=task.execution_id, 
                                               status="failed", 
                                               error="Max retries exceeded")
+                self._release_claims(task)
                 self.queue_client.delete_message(message)
                 return
             
-            # Execute task
-            success = self._execute_task(task)
+            # Execute task, keeping the message invisible to other workers while it runs
+            with self._keep_invisible(message):
+                success = self._execute_task(task)
             
             # Delete message on success
             if success:
@@ -227,6 +247,7 @@ class ContentProcessingWorker:
             if not pipeline_config:
                 logger.error(f"{self.name} pipeline not found: {task.pipeline_id}")
                 self._update_execution_status(execution_id=task.execution_id, status="failed", error="Pipeline not found")
+                self._release_claims(task)
                 return True
             
             # verify input content
@@ -234,6 +255,7 @@ class ContentProcessingWorker:
             if not content or len(content) == 0:
                 logger.error(f"{self.name} no input content for task {task.task_id}")
                 self._update_execution_status(execution_id=task.execution_id, status="failed", error="No input content")
+                self._release_claims(task)
                 return True
             
             # Execute pipeline synchronously (using asyncio.run)
@@ -241,6 +263,7 @@ class ContentProcessingWorker:
             
             if result and result.status == "completed":
                 self._update_execution_status(execution_id=task.execution_id, status="completed")
+                self._complete_claims(task)
                 should_save_output = self._get_vault_should_save_output(task.vault_id)
                 try:
                     self._save_execution_output(task.execution_id, result, should_save_output)
@@ -268,10 +291,12 @@ class ContentProcessingWorker:
             elif result and result.status == "failed":
                 logger.error(f"{self.name} task {task.task_id} failed during execution: {result.error}")
                 self._update_execution_status(execution_id=task.execution_id, status="failed", error=result.error)
+                self._release_claims(task)
                 self._save_execution_output(task.execution_id, result, should_save_output=False)
                 return True
             else:
                 self._update_execution_status(execution_id=task.execution_id, status=result.status, error="Pipeline execution has unknown status")
+                self._release_claims(task)
                 return True
                 
         except Exception as e:
@@ -471,6 +496,72 @@ class ContentProcessingWorker:
             logger.error(f"{self.name} error getting vault save output flag: {e}")
         
         return False
+    
+    # ------------------------------------------------------------------
+    # Running each task once
+    # ------------------------------------------------------------------
+    
+    def _renew_visibility(self, message) -> bool:
+        """Extend the message's visibility timeout; False when it is gone or received by another worker."""
+        try:
+            updated = self.queue_client.update_message_visibility(
+                message, self.settings.QUEUE_VISIBILITY_TIMEOUT_SECONDS
+            )
+            message.pop_receipt = updated.pop_receipt
+            return True
+        except Exception as e:
+            logger.warning(f"{self.name} could not renew message {message.id}: {type(e).__name__}")
+            return False
+    
+    @contextmanager
+    def _keep_invisible(self, message):
+        """Renew the message's visibility in the background while the block runs."""
+        interval = max(1, self.settings.QUEUE_VISIBILITY_TIMEOUT_SECONDS // 3)
+        stop = threading.Event()
+        
+        def renew():
+            while not stop.wait(interval):
+                if not self._renew_visibility(message):
+                    logger.warning(f"{self.name} lost message {message.id} while its task runs; it may run again")
+                    return
+        
+        thread = threading.Thread(target=renew, name=f"{self.name}-visibility", daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join()
+    
+    def _execution_completed(self, execution_id: str) -> bool:
+        """Whether the execution record already says completed (a read error counts as not completed)."""
+        try:
+            database = self.cosmos_client.get_database_client(self.settings.COSMOS_DB_NAME)
+            container = database.get_container_client(self.settings.COSMOS_DB_CONTAINER_VAULT_EXECUTIONS)
+            execution = container.read_item(item=execution_id, partition_key=execution_id)
+            return execution.get("status") == "completed"
+        except Exception as e:
+            logger.debug(f"{self.name} could not read execution {execution_id}: {type(e).__name__}")
+            return False
+    
+    def _idempotency_store(self) -> IdempotencyStore:
+        if self._idempotency is None:
+            self._idempotency = IdempotencyStore.from_settings(self.cosmos_client, self.settings, self.name)
+        return self._idempotency
+    
+    def _complete_claims(self, task: ContentProcessingTask):
+        """Remember the task's input keys as processed (no-op for inputs without keys)."""
+        if task.idempotency_record_ids:
+            self._idempotency_store().complete(
+                task.idempotency_record_ids,
+                task.execution_id,
+                task.idempotency_retention_seconds or DEFAULT_RETENTION_SECONDS,
+            )
+    
+    def _release_claims(self, task: ContentProcessingTask):
+        """Release the task's input keys after a failed run, so the same events can be sent again."""
+        if task.idempotency_record_ids:
+            self._idempotency_store().release(task.idempotency_record_ids, task.execution_id)
         
     def _signal_handler(self, signum, frame):
         """Handle shutdown signals"""

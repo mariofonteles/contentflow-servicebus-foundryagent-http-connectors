@@ -82,6 +82,9 @@ param cosmosDBContainerNames array = [
   {name: 'vault_exec_locks', partitionKey: '/id'}
   {name: 'vault_crawl_checkpoints', partitionKey: '/id'}
   {name: 'vault_executions', partitionKey: '/id'}
+  // Idempotency claims of input keys (Service Bus messages). Each record sets its own ttl; the module
+  // enables time to live on every container (defaultTtl -1: no expiry unless a record sets one).
+  {name: 'content_idempotency', partitionKey: '/id'}
 ]
 
 @description('Name of the blob storage container for documents')

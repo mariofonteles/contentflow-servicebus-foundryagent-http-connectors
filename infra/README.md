@@ -627,9 +627,15 @@ azd up
 
 For Terraform, see the [module README](terraform/modules/service-bus/README.md). Background: [Duplicate detection](https://learn.microsoft.com/azure/service-bus-messaging/duplicate-detection) and [Enable duplicate message detection](https://learn.microsoft.com/azure/service-bus-messaging/enable-duplicate-detection).
 
-### Delivery guarantee
+### Delivery guarantee and processing each message once
 
-Delivery is at-least-once. A message is completed only after its processing task is queued, so a message whose completion fails after the hand-off (lock lost, connection error) is redelivered and processed again. Make consumers and downstream steps idempotent by message ID. The output executor builds its message ID from the content item (default `{id.unique_id}-{executor_id}`), so a repeated run produces the same ID. If producers may resend messages, keep [duplicate detection](#duplicate-detection-on-by-default) on (it is the default; `SERVICE_BUS_DUPLICATE_DETECTION=false` turns it off), which Service Bus lets you set only when the queues are created (changing it on existing queues fails provisioning).
+Service Bus delivers at least once: a producer retries, a message whose completion fails after the hand-off (lock lost, connection error) is redelivered, and the same event can be sent again as a new message. The worker processes each message once per pipeline anyway:
+
+- **Idempotent intake (always on).** The source worker claims each message's idempotency key before it queues the processing task. The key is the message ID, or the values of `idempotency_key_fields` in the JSON body when the pipeline sets them (a business key, for example `event.id, event.last_modified`, which also catches the same event sent with a new message ID). A message whose key is completed, or claimed by a run still in progress, is completed as a duplicate, starts no execution, and is listed in the vault as a completed execution that "skipped duplicate item(s)". A run that completes marks its keys completed for `idempotency_retention_seconds` (7 days by default); a run that fails releases them, so the event can be sent again; a run that never ends (for example a stopped worker) stops blocking its keys after `idempotency_lease_seconds` (1 hour by default).
+- **The claims** are documents in the Cosmos DB container `content_idempotency`, which every deployment creates (time to live enabled; each document expires on its own). A document holds a hash of the pipeline and the key, never the key values. Existing deployments must provision the infrastructure (`azd provision`, or `azd up`) before they run this worker version: without the container, Service Bus batches are handed back to the queue and dead-lettered after 10 deliveries.
+- **One run per task.** The processing worker renews a task's queue message before it runs it and keeps it invisible while the run lasts, so a long run is not picked up by a second worker. A task received again after its execution completed is removed without running.
+
+Consumers of the output queue should still be idempotent by message ID. The output executor builds its message ID from the content item (default `{id.unique_id}-{executor_id}`), so a repeated run produces the same ID. [Duplicate detection](#duplicate-detection-on-by-default) stays useful in front of the intake: it discards a producer retry with the same message ID before any work, and Service Bus lets you set it only when the queues are created (changing it on existing queues fails provisioning).
 
 ### Polling interval
 

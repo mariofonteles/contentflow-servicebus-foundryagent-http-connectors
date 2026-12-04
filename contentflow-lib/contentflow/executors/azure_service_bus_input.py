@@ -142,6 +142,14 @@ class AzureServiceBusInputExecutor(InputExecutor):
     and dead-letters it after the entity's maximum delivery count. Messages that cannot
     be mapped (invalid body, missing or disallowed blob reference) are dead-lettered.
 
+    Each message is processed once per pipeline. The executor gives every item an idempotency
+    key: the message ID by default, or the values of idempotency_key_fields in the JSON body (a
+    business key, for example the event id and its last-modified time). The source worker claims
+    the key before it queues the processing task; a message whose key is completed, or claimed by
+    a run still in progress, is completed as a duplicate and starts no execution. A run that fails
+    releases its keys, so the event can be sent again. Unlike queue duplicate detection, this works
+    for messages with new message IDs and beyond the detection window (see idempotency_* settings).
+
     Optional content checks isolate well-formed messages that do not meet the pipeline's intake
     contract. They run after the body is parsed and before the content item is created (and before
     blob reference mapping). A message that fails them is dead-lettered with reason
@@ -179,10 +187,18 @@ class AzureServiceBusInputExecutor(InputExecutor):
         - json_schema (dict | str): JSON schema the parsed body must satisfy: an object, JSON text, or
           ${ENV_VAR} holding JSON text. Checked at creation; every $ref must resolve inside the schema
           itself (remote documents are never fetched). Default: None
+        - idempotency_key_fields (list[str] | str): Dot paths (object keys only) in the JSON body whose
+          values form the idempotency key, as a list or comma-separated text. A message that lacks one
+          fails the content checks. Default: None (the message ID is the key)
+        - idempotency_lease_seconds (int): How long a claimed key blocks other messages with the same
+          key while its run is in progress; after that, a run that never finished no longer blocks
+          them. Default: 3600
+        - idempotency_retention_seconds (int): How long a completed key is remembered. Default: 604800
+          (7 days)
 
     Output (crawl):
         Content with id.canonical_id/unique_id = message ID (or "sb-<sequence number>"),
-        data[body_field] = body, data["service_bus"] = message metadata.
+        data[body_field] = body, data["service_bus"] = message metadata (including idempotency_key).
     """
 
     def __init__(
@@ -233,7 +249,20 @@ class AzureServiceBusInputExecutor(InputExecutor):
         # Content checks (opt-in): required fields and a JSON schema, validated when the executor is created
         self.required_fields = self._parse_required_fields(self.get_setting("required_fields", default=None))
         self._schema_validator = self._build_schema_validator(self.get_setting("json_schema", default=None))
-        self._content_checks_enabled = bool(self.required_fields) or self._schema_validator is not None
+
+        # Idempotent intake (always on): the key is the message ID unless business key fields are configured
+        self.idempotency_key_fields = self._parse_required_fields(
+            self.get_setting("idempotency_key_fields", default=None), setting="idempotency_key_fields"
+        )
+        self.idempotency_lease_seconds = self._positive_int_setting(
+            "idempotency_lease_seconds", InputExecutor.idempotency_lease_seconds
+        )
+        self.idempotency_retention_seconds = self._positive_int_setting(
+            "idempotency_retention_seconds", InputExecutor.idempotency_retention_seconds
+        )
+        self._content_checks_enabled = (
+            bool(self.required_fields) or self._schema_validator is not None or bool(self.idempotency_key_fields)
+        )
 
         # Connector (validates namespace and credential settings)
         connector_settings: Dict[str, Any] = {
@@ -267,13 +296,23 @@ class AzureServiceBusInputExecutor(InputExecutor):
     # Content check settings
     # ------------------------------------------------------------------
 
-    def _parse_required_fields(self, value: Any) -> List[List[str]]:
-        """Parse required_fields (list or comma-separated text of dotted paths) into path segments."""
+    def _positive_int_setting(self, key: str, default: int) -> int:
+        value = self.get_setting(key, default=default)
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            number = 0
+        if isinstance(value, bool) or number < 1 or (isinstance(value, float) and not value.is_integer()):
+            raise ValueError(f"{self.id}: {key} must be a whole number of seconds, at least 1")
+        return number
+
+    def _parse_required_fields(self, value: Any, setting: str = "required_fields") -> List[List[str]]:
+        """Parse a list or comma-separated text of dotted paths (required_fields, idempotency_key_fields)."""
         if value is None:
             return []
 
         message = (
-            f"{self.id}: required_fields must be a list of non-empty dotted paths "
+            f"{self.id}: {setting} must be a list of non-empty dotted paths "
             f"(or comma-separated text), for example 'incident.id, severity'"
         )
         if isinstance(value, str):
@@ -594,6 +633,7 @@ class AzureServiceBusInputExecutor(InputExecutor):
             "application_properties": self._application_properties(message),
             "entity": self._entity,
             "source": self._source_name,
+            "idempotency_key": self._key_for(unique_id, parsed),
         }
 
         if blob_reference is not None:
@@ -616,6 +656,31 @@ class AzureServiceBusInputExecutor(InputExecutor):
         return content, None
 
     # ------------------------------------------------------------------
+    # Idempotent intake
+    # ------------------------------------------------------------------
+
+    def idempotency_key(self, content: Content) -> Optional[str]:
+        """The key computed when the message was mapped (message ID, or the configured body fields)."""
+        metadata = (content.data or {}).get("service_bus") if content is not None else None
+        key = metadata.get("idempotency_key") if isinstance(metadata, dict) else None
+        if isinstance(key, str) and key:
+            return key
+        unique_id = content.id.unique_id if content is not None and content.id else None
+        return f"message:{unique_id}" if unique_id else None
+
+    def _key_for(self, unique_id: str, parsed: Any) -> str:
+        """message:<id>, or fields:<canonical JSON of the key field values> (checked present by the content checks)."""
+        if not self.idempotency_key_fields:
+            return f"message:{unique_id}"
+        values = []
+        for path in self.idempotency_key_fields:
+            value = parsed
+            for key in path:
+                value = value[key]
+            values.append(value)
+        return "fields:" + json.dumps(values, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+    # ------------------------------------------------------------------
     # Content checks
     # ------------------------------------------------------------------
 
@@ -633,6 +698,11 @@ class AzureServiceBusInputExecutor(InputExecutor):
             for path in self.required_fields
             if self._is_missing_or_empty(parsed, path)
         ]
+        failures.extend(
+            f"missing or empty idempotency key field: {'.'.join(path)}"
+            for path in self.idempotency_key_fields
+            if self._is_missing_or_empty(parsed, path)
+        )
 
         if self._schema_validator is not None:
             schema_failures = set()

@@ -168,6 +168,22 @@ class InputExecutor(BaseExecutor, ABC):
     async def end_crawl(self) -> None:
         """Optional hook called by the source worker when a crawl ends, fails, or is stopped; no-op by default."""
     
+    # Idempotent intake: how long a claimed key blocks other deliveries while its run is in progress, and how
+    # long a completed key is remembered. Inputs that return keys can override them from their settings.
+    idempotency_lease_seconds: int = 3600
+    idempotency_retention_seconds: int = 7 * 24 * 3600
+    
+    def idempotency_key(self, content: Content) -> Optional[str]:
+        """
+        Key of the event that an item carries, or None (the default) for no duplicate check.
+        
+        When it returns a key, the source worker processes each key once per pipeline: an item whose key is
+        completed, or claimed by a run still in progress, is settled as a duplicate and starts no execution.
+        Inputs that deliver at least once (queues) return one; inputs that re-read changed content on purpose
+        keep the default.
+        """
+        return None
+    
     # async def crawl_all(
     #     self,
     #     checkpoint_timestamp: Optional[datetime] = None

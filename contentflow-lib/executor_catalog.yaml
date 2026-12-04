@@ -438,11 +438,38 @@ executor_catalog:
         default: null
         ui_component: "json"
 
+      idempotency_key_fields:
+        type: array
+        title: "Idempotency Key Fields"
+        description: "Dot paths into the JSON message body whose values identify the event, as a list or comma-separated text (for example event.id, event.last_modified). Each key is processed once per pipeline: a later message with the same key is completed as a duplicate and starts no execution. Leave empty to use the message ID. A message that lacks one of the fields fails the content checks."
+        placeholder: "event.id, event.last_modified"
+        required: false
+        default: null
+        ui_component: "input"
+
+      idempotency_lease_seconds:
+        type: integer
+        title: "Idempotency Lease (seconds)"
+        description: "How long a claimed key blocks other messages with the same key while its run is in progress. After the lease, a run that never finished (for example a stopped worker) no longer blocks them. Keep it longer than the queue wait plus the run time."
+        required: false
+        default: 3600
+        min: 1
+        ui_component: "number"
+
+      idempotency_retention_seconds:
+        type: integer
+        title: "Idempotency Retention (seconds)"
+        description: "How long a completed key is remembered, so that later messages with the same key are treated as duplicates. Default: 7 days."
+        required: false
+        default: 604800
+        min: 1
+        ui_component: "number"
+
     # UI metadata
     ui_metadata:
       icon: "service-bus-input"
       description_short: "Trigger pipelines from Service Bus"
-      description_long: "Receives messages from an Azure Service Bus queue or topic subscription in peek-lock mode and starts a pipeline execution for each batch. Messages are settled safely: completed after the task is queued, abandoned on failure, and dead-lettered when invalid. Supports managed identity authentication and claim-check payloads stored in Blob Storage."
+      description_long: "Receives messages from an Azure Service Bus queue or topic subscription in peek-lock mode and starts a pipeline execution for each batch. Messages are settled safely: completed after the task is queued, abandoned on failure, and dead-lettered when invalid. Each message (or each business key) is processed once per pipeline. Supports managed identity authentication and claim-check payloads stored in Blob Storage."
 
   ########################################################
   # Azure Blob Content Retriever

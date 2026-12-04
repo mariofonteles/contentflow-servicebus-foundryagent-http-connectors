@@ -17,9 +17,9 @@ pipelines:
     description: "Service Bus input -> processing -> Service Bus output"
     executors:
       # Receives messages. In a vault, the worker completes each message after the
-      # processing task is queued. When the pipeline runs in-process (as in this
-      # sample) messages are only peeked and never settled. Delivery is at-least-once:
-      # downstream consumers should be idempotent by message ID.
+      # processing task is queued, and processes each message once per pipeline (idempotent
+      # intake by message ID, or by idempotency_key_fields). When the pipeline runs in-process
+      # (as in this sample) messages are only peeked and never settled.
       - id: receive
         type: azure_service_bus_input
         settings:
@@ -39,6 +39,9 @@ pipelines:
           # The dead-letter description lists failing locations only, never values.
           # required_fields: ["event", "data.title"]   # dot paths that must exist and be non-empty
           # json_schema: "${SERVICE_BUS_MESSAGE_SCHEMA}"   # or an inline object; references must stay inside the schema
+          # Idempotent intake is always on; by default the message ID is the key. A business key also
+          # catches the same event sent again with a new message ID:
+          # idempotency_key_fields: ["event.id", "event.last_modified"]
           # Claim check: allowed_blob_storage_account is required when blob_reference_field is set.
           # The identifier then points to the blob so azure_blob_content_retriever can fetch it.
           # blob_reference_field: "document.blob"

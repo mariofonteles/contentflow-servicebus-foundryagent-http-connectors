@@ -322,12 +322,14 @@ contentflow-worker/
 1. **Content Processing Workers** (Multiple processes)
    - Poll Azure Storage Queue for processing tasks
    - Execute pipeline on content items (skip input executors)
+   - Run each task once (the message stays invisible while it runs; completed executions are not run again)
    - Update execution status in Cosmos DB
    - Handle retries and error recovery
 
 2. **Input Source Workers** (Single process)
    - Query Cosmos DB for enabled pipelines
    - Execute input executors to discover content
+   - Claim idempotency keys for inputs that return them (`InputExecutor.idempotency_key`; Service Bus: message ID or `idempotency_key_fields`) in the `content_idempotency` container, so each key is processed once per pipeline
    - Create processing tasks for discovered items
    - Report each hand-off to the input executor (`acknowledge_batch`) and end each crawl (`end_crawl`), so queue-based inputs such as Service Bus settle messages only after the task is queued
    - Queue tasks for content workers
