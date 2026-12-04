@@ -20,10 +20,30 @@ from agent_framework import Workflow, WorkflowRunResult, WorkflowEvent
 import yaml
 
 from ..models import Content
+from ..executors.base import NotRoutedBatch
 from .pipeline_factory import PipelineFactory
 from ._pipeline import PipelineEvent, PipelineResult, PipelineStatus
+from ._routing import is_router_id
 
 logger = logging.getLogger("contentflow.lib.pipeline.executor")
+
+
+def _event_executor_id(event: Any) -> Optional[str]:
+    """The id of the executor an event belongs to, if any."""
+    if hasattr(event, "executor_id"):
+        return event.executor_id
+    return getattr(event, "source_executor_id", None)
+
+
+def _is_internal_event(event: Any) -> bool:
+    """Whether an event comes from an internal routing step of a conditional edge."""
+    return is_router_id(_event_executor_id(event))
+
+
+def _carries_items(data: Any) -> bool:
+    """Whether the data of an output event is a result: not empty and not a not-routed batch."""
+    return bool(data) and not isinstance(data, NotRoutedBatch)
+
 
 class PipelineExecutor:
     """
@@ -295,25 +315,30 @@ class PipelineExecutor:
             workflow_run_result : WorkflowRunResult = await self._pipeline.run(input)
             logger.debug(f"Workflow Run Result obtained...")
 
+            # events of internal routing steps (conditional edges) are not part of the pipeline
+            visible_events = [event for event in workflow_run_result if not _is_internal_event(event)]
+
             events = [PipelineEvent(
                 event_type=event.type,
-                executor_id=event.executor_id if hasattr(event, "executor_id") else (event.source_executor_id if hasattr(event, "source_executor_id") else None),
+                executor_id=_event_executor_id(event),
                 data=event.data if hasattr(event, "data") else {},
                 error=None
-            ) for event in workflow_run_result]
+            ) for event in visible_events]
             
-            # get the data from the last output event
-            workflow_output_events = [event for event in workflow_run_result if event.type == "output"]
+            # get the data from the last output event that carries items (an empty or
+            # not-routed output of a branch that got nothing never replaces it)
+            workflow_output_events = [
+                event for event in visible_events
+                if event.type == "output" and _carries_items(event.data)
+            ]
             if len(workflow_output_events) > 0:
-                last_output_event = workflow_output_events[-1]
-                if last_output_event.data:
-                    result = last_output_event.data
-                    if isinstance(result, Content):
-                        result = cast(Content, result)
-                    elif isinstance(result, list):
-                        result = cast(List[Content], result)
-                    
-                    logger.debug(f"Extracted result with {len(result) if isinstance(result, list) else 1} document(s) from last output event. ")
+                result = workflow_output_events[-1].data
+                if isinstance(result, Content):
+                    result = cast(Content, result)
+                elif isinstance(result, list):
+                    result = cast(List[Content], result)
+                
+                logger.debug(f"Extracted result with {len(result) if isinstance(result, list) else 1} document(s) from last output event. ")
             
             status = PipelineStatus.COMPLETED
             logger.info(f"Pipeline execution completed: {self.pipeline_name}")
@@ -373,10 +398,14 @@ class PipelineExecutor:
         
         try:
             async for event in self._pipeline.run(message=input, stream=True):
+                # Events of internal routing steps (conditional edges) are not part of the pipeline
+                if _is_internal_event(event):
+                    continue
+                
                 # Create pipeline event
                 pipeline_event = PipelineEvent(
                     event_type=event.type,
-                    executor_id=event.executor_id if hasattr(event, "executor_id") else (event.source_executor_id if hasattr(event, "source_executor_id") else None),
+                    executor_id=_event_executor_id(event),
                     data=event.data if hasattr(event, "data") else {}
                 )
                 

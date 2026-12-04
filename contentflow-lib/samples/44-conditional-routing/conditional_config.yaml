@@ -1,49 +1,118 @@
 # Conditional Routing Configuration
 #
-# Demonstrates routing based on document properties
+# Conditions on the connections between executors route each content item to the branch it
+# belongs to. This sample uses catalog executors only and runs offline.
+#
+#   first_match_routing  - type: conditional           each item goes to the FIRST matching target,
+#                                                      or to the default target
+#   every_match_routing  - type: conditional_parallel  each item goes to EVERY matching target
+#
+# Items are support tickets with data.category, data.priority and data.subject.
+# A branch step marks the tickets it handles: field_mapper copies data.subject to
+# data.handled_by.<step id>, so the result shows which branches each ticket went through.
 
 pipelines:
-  - name: conditional_routing
+  - name: first_match_routing
     executors:
-      - id: get_content
-        type: content_retriever
-        
-      - id: extract
-        type: document_intelligence_extractor
+      - id: classify
+        type: pass_through
+
+      - id: billing_queue
+        type: field_mapper
         settings:
-          doc_intelligence_endpoint: "${AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT}"
-      
-      # PDF-specific processing
-      - id: process_pdf
-        type: custom_ai_prompt
+          mappings: '{"subject": "handled_by.billing_queue"}'
+
+      - id: tech_urgent_queue
+        type: field_mapper
         settings:
-          system_prompt: "Process PDF document"
-          user_prompt: "Analyze PDF: {content}"
-      
-      # Image-specific processing  
-      - id: process_image
-        type: custom_ai_prompt
+          mappings: '{"subject": "handled_by.tech_urgent_queue"}'
+
+      - id: tech_queue
+        type: field_mapper
         settings:
-          system_prompt: "Process image document"
-          user_prompt: "Analyze image: {content}"
-      
-      # Text-specific processing
-      - id: process_text
-        type: custom_ai_prompt
+          mappings: '{"subject": "handled_by.tech_queue"}'
+
+      - id: general_queue
+        type: field_mapper
         settings:
-          system_prompt: "Process text document"
-          user_prompt: "Analyze text: {content}"
-    
-    # Conditional edges based on document type
+          mappings: '{"subject": "handled_by.general_queue"}'
+
+      # Join: waits for a message from every branch, then merges what was routed
+      - id: collect
+        type: fan_in_aggregator
+
     edges:
-      - from: get_content
-        to: extract
-      
-      - from: extract
+      # Conditions are evaluated per item, in the order written; the first true one wins.
+      # A technical ticket with high priority also meets the tech_queue condition,
+      # but it is sent to tech_urgent_queue only.
+      - from: classify
         to:
-          - target: process_pdf
-            condition: "document.metadata.get('file_type') == 'pdf'"
-          - target: process_image
-            condition: "document.metadata.get('file_type') in ['jpg', 'png', 'jpeg']"
-          - target: process_text
-            condition: "document.metadata.get('file_type') == 'txt'"
+          - target: billing_queue
+            condition: "data.category == 'billing'"
+          - target: tech_urgent_queue
+            condition: "data.category == 'technical' and data.priority == 'high'"
+          - target: tech_queue
+            condition: "data.category == 'technical'"
+          - target: general_queue
+            condition: default
+        type: conditional
+
+      - from: [billing_queue, tech_urgent_queue, tech_queue, general_queue]
+        to: collect
+        type: join
+
+  - name: every_match_routing
+    executors:
+      - id: classify
+        type: pass_through
+
+      - id: audit_log
+        type: field_mapper
+        settings:
+          mappings: '{"subject": "handled_by.audit_log"}'
+
+      - id: escalate
+        type: field_mapper
+        settings:
+          mappings: '{"subject": "handled_by.escalate"}'
+
+      # A branch can have several steps: both only see the items routed to it
+      - id: notify_billing
+        type: field_mapper
+        settings:
+          mappings: '{"subject": "handled_by.notify_billing"}'
+
+      - id: billing_review
+        type: field_mapper
+        settings:
+          mappings: '{"subject": "handled_by.billing_review"}'
+
+      - id: triage
+        type: field_mapper
+        settings:
+          mappings: '{"subject": "handled_by.triage"}'
+
+      - id: collect
+        type: fan_in_aggregator
+
+    edges:
+      # Every item goes to every target whose condition it meets. A target without a condition
+      # (audit_log) gets every item; the default target (triage) gets the items that met no
+      # condition.
+      - from: classify
+        to:
+          - target: audit_log
+          - target: escalate
+            condition: "data.priority == 'high'"
+          - target: notify_billing
+            condition: "data.category == 'billing'"
+          - target: triage
+            condition: default
+        type: conditional_parallel
+
+      - from: notify_billing
+        to: billing_review
+
+      - from: [audit_log, escalate, billing_review, triage]
+        to: collect
+        type: join

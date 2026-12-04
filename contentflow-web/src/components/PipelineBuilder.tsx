@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import ReactFlow, {
   Node,
   Edge,
@@ -10,6 +10,8 @@ import ReactFlow, {
   Connection,
   MarkerType,
   BackgroundVariant,
+  FitViewOptions,
+  ReactFlowInstance,
   useReactFlow, useNodesInitialized
 } from "reactflow";
 import "reactflow/dist/style.css";
@@ -37,13 +39,15 @@ import {
   Film, Wand2, Network, FolderInput, Save, Brain, GitBranch, FileText, Search,
   FileUp, FilePlus, Code, Layout, Loader2, Clock,
   Settings, Repeat,
-  BookOpen
+  BookOpen, Split
 } from "lucide-react";
 import { toast } from "sonner";
 import { ExecutorNode } from "@/components/pipeline/ExecutorNode";
 import { SubPipelineNode } from "@/components/pipeline/SubPipelineNode";
 import { ForEachContentNode } from "@/components/pipeline/ForEachContentNode";
+import { ConditionalEdge } from "@/components/pipeline/ConditionalEdge";
 import { ExecutorConfigDialog } from "@/components/pipeline/ExecutorConfigDialog";
+import { EdgeConditionDialog } from "@/components/EdgeConditionDialog";
 import { PipelineSaveDialog, PipelineSaveDialogDataProps } from "@/components/pipeline/PipelineSaveDialog";
 import { LoadPipelinesDialog } from "@/components/pipeline/LoadPipelinesDialog";
 import { PipelineYamlEditor } from "@/components/pipeline/PipelineYamlEditor";
@@ -51,7 +55,7 @@ import { PipelineExecutionStatus } from "@/components/pipeline/PipelineExecution
 import { PipelineExecutionsListDialog } from "@/components/pipeline/PipelineExecutionsListDialog";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { PipelineTemplate, ExecutorCatalogDefinition, Pipeline, SavePipelineRequest } from "@/types/components";
-import { nodesToYaml, yamlToNodes } from "@/lib/pipelineYamlConverter";
+import { nodesToYaml, yamlToNodes, applyEdgeCondition, findConditionalEdgeIssues, EdgeConditionUpdate, CONDITIONAL_EDGE_TYPE } from "@/lib/pipelineYamlConverter";
 import { getPipelines, savePipeline as savePipelineApi, deletePipeline as deletePipelineApi, executePipeline, getExecutionHistory } from "@/lib/api/pipelinesApi";
 import { getExecutors } from "@/lib/api/executorsApi";
 import { ExecutorWithUI, enrichExecutorsWithUI } from "@/lib/executorUiMapper";
@@ -63,6 +67,13 @@ const nodeTypes = {
   foreachcontent: ForEachContentNode,
 };
 
+const edgeTypes = {
+  [CONDITIONAL_EDGE_TYPE]: ConditionalEdge,
+};
+
+// A loaded pipeline is fitted to the canvas; the maximum zoom keeps small pipelines from being enlarged
+const FIT_VIEW_OPTIONS: FitViewOptions = { padding: 0.1, maxZoom: 1 };
+
 export const PipelineBuilder = () => {
   const [nodes, setNodes, onNodesChange] = useNodesState([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState([]);
@@ -70,6 +81,7 @@ export const PipelineBuilder = () => {
   const [configDialogOpen, setConfigDialogOpen] = useState(false);
   const [selectedNode, setSelectedNode] = useState<Node | null>(null);
   const [selectedEdges, setSelectedEdges] = useState<string[]>([]);
+  const [conditionEdgeId, setConditionEdgeId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [expandedCategories, setExpandedCategories] = useState<Record<string, boolean>>({});
   const [showAllInCategory, setShowAllInCategory] = useState<Record<string, boolean>>({});
@@ -84,6 +96,10 @@ export const PipelineBuilder = () => {
   const [loadDialogOpen, setLoadDialogOpen] = useState(false);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+
+  // Canvas instance and the pending "fit the view to the pipeline just loaded"
+  const [flowInstance, setFlowInstance] = useState<ReactFlowInstance | null>(null);
+  const fitOnLoadRef = useRef(false);
   
   // YAML view state
   const [viewMode, setViewMode] = useState<"canvas" | "yaml">("canvas");
@@ -221,6 +237,23 @@ export const PipelineBuilder = () => {
     }
   }, [viewMode, nodes, edges, currentPipeline]);
 
+  // The canvas is unmounted in the YAML view: forget its instance until the canvas initializes again
+  useEffect(() => {
+    if (viewMode !== "canvas") setFlowInstance(null);
+  }, [viewMode]);
+
+  // Fit the view to a pipeline that was just loaded. fitView does nothing (and returns false) until the
+  // canvas has measured every node, so this retries on each node update until it succeeds, then stops:
+  // later edits do not move the view.
+  useEffect(() => {
+    if (!fitOnLoadRef.current) return;
+    if (nodes.length === 0) {
+      fitOnLoadRef.current = false;
+    } else if (flowInstance?.fitView(FIT_VIEW_OPTIONS)) {
+      fitOnLoadRef.current = false;
+    }
+  }, [nodes, flowInstance]);
+
   const loadTemplate = (template: PipelineTemplate) => {
     
     setLoadedTemplate(template);
@@ -253,6 +286,7 @@ export const PipelineBuilder = () => {
     })));
     setSelectedEdges([]);
     setLoadedTemplate(template);
+    fitOnLoadRef.current = true;
   };
 
   const onConnect = useCallback(
@@ -390,6 +424,28 @@ export const PipelineBuilder = () => {
   const handleEdgeClick = useCallback((_event: React.MouseEvent, edge: Edge) => {
     setSelectedEdges([edge.id]);
   }, []);
+
+  // Open the condition dialog; the selection is cleared so Delete/Backspace in the dialog cannot remove the connection
+  const openEdgeConditionDialog = useCallback((edgeId: string) => {
+    setSelectedEdges([]);
+    setConditionEdgeId(edgeId);
+  }, []);
+
+  const handleEdgeDoubleClick = useCallback((_event: React.MouseEvent, edge: Edge) => {
+    openEdgeConditionDialog(edge.id);
+  }, [openEdgeConditionDialog]);
+
+  const getNodeName = (nodeId: string): string => {
+    const node = nodes.find((candidate) => candidate.id === nodeId);
+    return node?.data?.config?.name || node?.data?.label || nodeId;
+  };
+
+  const handleEdgeConditionSave = (edgeId: string, update: EdgeConditionUpdate) => {
+    setEdges((eds) => applyEdgeCondition(eds, edgeId, update));
+    setConditionEdgeId(null);
+    setHasUnsavedChanges(true);
+    toast.success(update.removeFromRouting ? "Connection removed from conditional routing" : "Connection updated");
+  };
 
   const handlePaneClick = useCallback(() => {
     setSelectedEdges([]);
@@ -584,6 +640,11 @@ export const PipelineBuilder = () => {
       toast.error("Cannot save an empty pipeline");
       return;
     }
+    // The pipeline engine rejects these combinations when it builds the pipeline
+    const conditionIssues = findConditionalEdgeIssues(edges, getNodeName);
+    if (conditionIssues.length > 0) {
+      toast.warning(`Connection conditions need attention: ${conditionIssues.join(" ")}`);
+    }
     setSaveDialogOpen(true);
   };
 
@@ -636,7 +697,27 @@ export const PipelineBuilder = () => {
   };
 
   const loadPipeline = (pipeline: Pipeline) => {
-    setNodes(pipeline.nodes.map(node => {
+    // Pipelines saved without a canvas (for example created through the API with only
+    // YAML) have no stored nodes: build the canvas from the YAML instead.
+    let pipelineNodes: Node[] = Array.isArray(pipeline.nodes) ? pipeline.nodes : [];
+    let pipelineEdges: Edge[] = pipeline.edges ?? [];
+    let conversionFailed = false;
+
+    if (pipelineNodes.length === 0 && typeof pipeline.yaml === "string" && pipeline.yaml.trim() !== "") {
+      try {
+        const converted = yamlToNodes(pipeline.yaml, executorTypes);
+        pipelineNodes = converted.nodes;
+        pipelineEdges = converted.edges;
+      } catch (error) {
+        console.error("Failed to build the canvas from pipeline YAML:", error);
+        toast.error(error instanceof Error ? error.message : "Failed to build the canvas from pipeline YAML");
+        pipelineNodes = [];
+        pipelineEdges = [];
+        conversionFailed = true;
+      }
+    }
+
+    setNodes(pipelineNodes.map(node => {
       // Re-hydrate executor with full details from catalog
       const fullExecutor = executorTypes.find(et => et.id === node.data.executor?.id);
       
@@ -654,7 +735,8 @@ export const PipelineBuilder = () => {
         },
       };
     }));
-    setEdges(pipeline.edges);
+    setEdges(pipelineEdges);
+    fitOnLoadRef.current = true;
     setSelectedEdges([]);
     setCurrentPipeline(pipeline);
     setHasUnsavedChanges(false);
@@ -664,7 +746,9 @@ export const PipelineBuilder = () => {
     newUrl.searchParams.set('pipeline', pipeline.id);
     window.history.pushState({}, '', newUrl.toString());
     
-    toast.success(`Loaded: ${pipeline.name}`);
+    if (!conversionFailed) {
+      toast.success(`Loaded: ${pipeline.name}`);
+    }
     // Check if this pipeline has executions
     checkPipelineExecutions();
   };
@@ -743,8 +827,9 @@ export const PipelineBuilder = () => {
     }
   };
 
-  const onReactFlowInitialized = useCallback((reactFlowInstance) => {
-    reactFlowInstance.fitView();
+  const onReactFlowInitialized = useCallback((reactFlowInstance: ReactFlowInstance) => {
+    setFlowInstance(reactFlowInstance);
+    reactFlowInstance.fitView(FIT_VIEW_OPTIONS);
   }, []);
 
   return (
@@ -984,6 +1069,20 @@ export const PipelineBuilder = () => {
 
             {viewMode === "canvas" ? (
               <>
+                {selectedEdges.length === 1 && (
+                  <div className="absolute top-4 left-4 z-10">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="gap-2 bg-card shadow-lg"
+                      title="Set a routing condition on the selected connection (or double-click the connection)"
+                      onClick={() => openEdgeConditionDialog(selectedEdges[0])}
+                    >
+                      <Split className="w-4 h-4" />
+                      Edit condition
+                    </Button>
+                  </div>
+                )}
                 <div className="absolute inset-0">
                   <ReactFlow
                     nodes={nodes}
@@ -1001,9 +1100,12 @@ export const PipelineBuilder = () => {
                     onConnect={onConnect}
                     onNodeDoubleClick={handleNodeDoubleClick}
                     onEdgeClick={handleEdgeClick}
+                    onEdgeDoubleClick={handleEdgeDoubleClick}
                     onPaneClick={handlePaneClick}
                     nodeTypes={nodeTypes}
+                    edgeTypes={edgeTypes}
                     defaultViewport={{ x: 0, y: 0, zoom: 0.8 }}
+                    minZoom={0.1}
                     attributionPosition="bottom-left"
                     deleteKeyCode="Delete"
                     edgesFocusable={true}
@@ -1045,6 +1147,15 @@ export const PipelineBuilder = () => {
         initialConfig={selectedNode?.data.config}
         onSave={handleConfigSave}
         availablePipelines={loadedPipelines}
+      />
+
+      <EdgeConditionDialog
+        open={conditionEdgeId !== null}
+        onOpenChange={(open) => !open && setConditionEdgeId(null)}
+        edge={edges.find((edge) => edge.id === conditionEdgeId) ?? null}
+        edges={edges}
+        getNodeName={getNodeName}
+        onSave={handleEdgeConditionSave}
       />
 
       <PipelineSaveDialog

@@ -23,6 +23,17 @@ from ..models import Content, ContentIdentifier
 
 logger = logging.getLogger("contentflow.executors.base")
 
+
+class NotRoutedBatch(list):
+    """
+    Empty batch that tells a branch nothing was routed to it by a conditional edge.
+
+    Every executor passes it downstream without processing it, so that a join after
+    conditional branches receives a message from every branch. It is a ``list`` subclass
+    so that it is accepted wherever a (possibly empty) list of content items is.
+    """
+
+
 class BaseExecutor(Executor, ABC):
     """
     Base executor for content processing workflows.
@@ -268,6 +279,13 @@ class BaseExecutor(Executor, ABC):
             input: The content or list of contents to process
             ctx: The workflow execution context
         """
+        
+        ##########################################
+        # A not-routed batch is passed on as is, before any setting is looked at
+        if isinstance(input, NotRoutedBatch):
+            await ctx.send_message(input)
+            await ctx.yield_output(input)
+            return
         
         ##########################################
         # Skip processing if executor is disabled
