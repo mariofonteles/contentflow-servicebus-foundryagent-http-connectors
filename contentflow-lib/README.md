@@ -183,6 +183,8 @@ ContentFlow includes **40+ pre-built executors** organized in `executor_catalog.
 - `azure_blob_writer` - Write to Blob Storage
 - `azure_service_bus_output` - Publish one message per item to a Service Bus queue or topic
 - `ai_search_index_writer` - Write to Azure AI Search
+- `http_request` - Call one configured HTTP endpoint per item (Azure REST APIs, Entra-protected Logic Apps) with the ContentFlow identity and store the result in the item
+- `http_output` - The `http_request` executor as a delivery step that fails the run when the call fails
 
 ---
 

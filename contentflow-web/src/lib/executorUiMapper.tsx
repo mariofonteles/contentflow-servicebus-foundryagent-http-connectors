@@ -18,6 +18,7 @@ import { ServiceBusInput, ServiceBusOutput } from "@/components/icons/serviceBus
 import type { ExecutorCatalogDefinition } from "@/types/components";
 import { FoundryAgent } from "@/components/icons/foundryAgentIcon";
 import { TableRow } from "@/components/ui/table";
+import { HttpOutput, HttpRequest } from "@/components/icons/httpIcons";
 
 /**
  * Extended executor type that includes UI metadata
@@ -59,6 +60,8 @@ const executorUIIconMap: Record<string, React.ReactNode> = {
   "shield": <Shield className="w-5 h-5" />,
   "key": <Key className="w-5 h-5" />,
   "globe": <Globe className="w-5 h-5" />,
+  "http-request": <HttpRequest className="w-5 h-5" />,
+  "http-output": <HttpOutput className="w-5 h-5" />,
   "languages": <Languages className="w-5 h-5" />,
   "forward": <ArrowRight className="w-5 h-5" />,
   "text-search": <TextSearch className="w-5 h-5" />,
