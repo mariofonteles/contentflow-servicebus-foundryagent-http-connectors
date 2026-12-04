@@ -679,7 +679,8 @@ infra/
     ├── pre-deploy.sh          # Pre-deployment validation
     ├── post-deploy.sh         # Post-deployment summary
     ├── post-deploy-api.sh     # API-specific post-deploy
-    └── post-deploy-worker.sh  # Worker-specific post-deploy
+    ├── post-deploy-worker.sh  # Worker-specific post-deploy
+    └── publish_foundry_agents.py  # Publish Foundry prompt agent definitions (YAML/JSON) as new agent versions
 ```
 
 ## Bicep Templates

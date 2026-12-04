@@ -86,7 +86,7 @@ Executors are reusable, configurable processors that operate on `Content` object
 | **Input** | `azure_blob_input_discovery`, `azure_service_bus_input`, `local_file_reader`, `web_scraper` |
 | **Extraction** | `pdf_extractor`, `azure_document_intelligence_extractor`, `word_extractor`, `excel_extractor` |
 | **Processing** | `recursive_text_chunker`, `entity_extraction_executor`, `sentiment_analysis_executor`, `field_mapper_executor` |
-| **AI/ML** | `azure_openai_embeddings_executor`, `azure_openai_agent_executor`, `content_classifier_executor` |
+| **AI/ML** | `azure_openai_embeddings_executor`, `azure_openai_agent_executor`, `foundry_agent`, `content_classifier_executor` |
 | **Output** | `azure_blob_writer`, `ai_search_index_uploader` |
 
 ### Content Model
@@ -157,6 +157,9 @@ ContentFlow includes **40+ pre-built executors** organized in `executor_catalog.
 **AI & Analysis:**
 - `azure_openai_embeddings_executor` - Generate vector embeddings
 - `azure_openai_agent_executor` - Run agentic workflows with OpenAI
+- `foundry_agent` - Invoke a versioned Foundry prompt agent with delimited data and validated JSON output
+  - Pin `agent_version`: without it the service uses its latest released version and the step logs one warning.
+  - Production logging: do not enable `AZURE_AI_PROJECTS_CONSOLE_LOGGING`, DEBUG logging of the `openai` logger, or `OPENAI_LOG=debug`; they print request and response bodies (prompt, data, and output). The step itself never logs them.
 - `azure_content_understanding_extractor` - Semantic analysis
 - `summarization_executor` - Create summaries
 - `entity_extraction_executor` - NER and entity identification

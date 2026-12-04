@@ -2427,6 +2427,210 @@ executor_catalog:
       description_long: "Execute AI agent instructions using Azure OpenAI with the agent-framework."
 
   ########################################################
+  # Microsoft Foundry prompt agent (invoked by name and version)
+  - id: foundry_agent
+    name: "Foundry Agent"
+    description: "Invoke a versioned Microsoft Foundry prompt agent with delimited data and validated JSON output"
+    module_path: contentflow.executors.foundry_agent_executor
+    class_name: FoundryAgentExecutor
+    tags: [ai, agent, foundry, llm, structured-output]
+    category: "analyse"
+    version: "1.0"
+
+    # Settings schema
+    settings_schema:
+      # common settings
+      enabled:
+        type: boolean
+        title: "Enabled"
+        description: "Enable or disable this executor"
+        required: false
+        default: true
+        ui_component: "checkbox"
+
+      condition:
+        type: string
+        title: "Condition"
+        description: "Condition to evaluate for each content item to determine if it should be processed"
+        required: false
+        default: null
+        ui_component: "textarea"
+
+      fail_pipeline_on_error:
+        type: boolean
+        title: "Fail Pipeline On Error"
+        description: "Fail the step when an item fails. Cannot be false together with Continue On Error false, because a failure would be neither raised nor recorded"
+        required: false
+        default: true
+        ui_component: "checkbox"
+
+      debug_mode:
+        type: boolean
+        title: "Debug Mode"
+        description: "Enable debug mode for detailed logging (counts, labels, and lengths only; never prompt, data, or output)"
+        required: false
+        default: false
+        ui_component: "checkbox"
+
+      # executor-specific settings
+      project_endpoint:
+        type: string
+        title: "Foundry Project Endpoint"
+        description: "Microsoft Foundry project endpoint, for example https://<account>.services.ai.azure.com/api/projects/<project>. Supports ${ENV_VAR}. Authentication uses the default Azure credential (managed identity in Azure); no key is accepted"
+        required: true
+        default: null
+        ui_component: "input"
+
+      agent_name:
+        type: string
+        title: "Agent Name"
+        description: "Name of the prompt agent in the Foundry project (letters, digits, and hyphens; up to 63 characters)"
+        required: true
+        default: null
+        ui_component: "input"
+
+      agent_version:
+        type: string
+        title: "Agent Version"
+        description: "Agent version to invoke. Pin a version for reproducible behavior; when empty the service default (latest released version) is used and one warning is logged"
+        required: false
+        default: null
+        ui_component: "input"
+
+      prompt:
+        type: string
+        title: "Prompt"
+        description: "Optional fixed text placed before the data. Instructions belong to the agent definition, not to the pipeline"
+        required: false
+        default: null
+        ui_component: "textarea"
+
+      input_fields:
+        type: object
+        title: "Input Fields"
+        description: "Content fields sent to the agent as data blocks: a list of dotted paths in the content data (each path is the block label) or a mapping of label to path. Labels use letters, digits, underscore, dot, and hyphen (up to 64 characters)"
+        required: true
+        default: null
+        ui_component: "json"
+
+      output_schema:
+        type: object
+        title: "Output Schema"
+        description: "Optional JSON schema the agent output must match. Non-conforming output is retried (Max Output Retries) and then fails the item; it is never stored. Only local $ref references (starting with #) are allowed: remote or file schemas are never fetched"
+        required: false
+        default: null
+        ui_component: "json"
+
+      parse_response_as_json:
+        type: boolean
+        title: "Parse Response As JSON"
+        description: "Parse the agent response as JSON. When not set, JSON parsing applies if an output schema is set; false with an output schema is rejected"
+        required: false
+        default: null
+        ui_component: "checkbox"
+
+      max_output_retries:
+        type: integer
+        title: "Max Output Retries"
+        description: "Extra requests when the output is not valid JSON or does not match the output schema"
+        required: false
+        default: 1
+        min: 0
+        max: 5
+        increment: 1
+        ui_component: "number"
+
+      output_field:
+        type: string
+        title: "Output Field"
+        description: "Content data field that receives the validated agent output"
+        required: false
+        default: "agent_output"
+        ui_component: "input"
+
+      metadata_field:
+        type: string
+        title: "Metadata Field"
+        description: "Content data field that receives the run metadata (status, response ID, agent name and version, model, token counts, elapsed milliseconds, attempts, error)"
+        required: false
+        default: "agent_run"
+        ui_component: "input"
+
+      timeout_seconds:
+        type: integer
+        title: "Request Timeout Seconds"
+        description: "Timeout of one request to the agent in seconds. Must fit in the per-item time budget (Timeout Seconds Per Item) with a 5 second margin"
+        required: false
+        default: 120
+        min: 1
+        ui_component: "number"
+
+      max_retries:
+        type: integer
+        title: "Max Retries"
+        description: "Maximum retries for throttling, server errors, timeouts, and connection errors. Client errors are never retried"
+        required: false
+        default: 3
+        min: 0
+        max: 10
+        increment: 1
+        ui_component: "number"
+
+      retry_backoff_seconds:
+        type: number
+        title: "Retry Backoff Seconds"
+        description: "Seconds to wait before the first retry; a retry-after hint from the service is honored up to 60 seconds"
+        required: false
+        default: 1
+        min: 0
+        increment: 1
+        ui_component: "number"
+
+      retry_backoff_factor:
+        type: number
+        title: "Retry Backoff Factor"
+        description: "Factor to multiply the wait time for each further retry"
+        required: false
+        default: 2
+        min: 1
+        increment: 0.1
+        ui_component: "number"
+
+      max_concurrent:
+        type: integer
+        title: "Max Concurrent Parallel Executions"
+        description: "Maximum number of content items sent to the agent at the same time"
+        required: false
+        default: 3
+        min: 1
+        max: 10
+        increment: 1
+        ui_component: "number"
+
+      timeout_secs:
+        type: integer
+        title: "Timeout Seconds Per Item"
+        description: "Per-item time budget in seconds, including retries. No attempt starts that cannot finish within the remaining budget"
+        required: false
+        default: 600
+        min: 10
+        ui_component: "number"
+
+      continue_on_error:
+        type: boolean
+        title: "Continue On Error"
+        description: "When true, a failed item is recorded in the metadata field (status failed, sanitized error) and the other items continue; when false (default) the item's error is raised"
+        required: false
+        default: false
+        ui_component: "checkbox"
+
+    # UI metadata
+    ui_metadata:
+      icon: "foundry-agent"
+      description_short: "Invoke a Foundry prompt agent"
+      description_long: "Invokes a prompt agent defined and versioned in a Microsoft Foundry project, by name and version, once per content item. The selected content fields are sent as delimited JSON data blocks (treated as data, not instructions) and the JSON output is validated against an optional schema before it is stored with run metadata. Pin an agent version for reproducible behavior. Requests that ask for approval or consent, or for client-side tool calls, fail the item; nothing is ever approved. Prompt, data, and output are never logged by this step. Do not enable AZURE_AI_PROJECTS_CONSOLE_LOGGING, DEBUG logging of the openai logger, or OPENAI_LOG=debug in production: they print request and response bodies."
+
+  ########################################################
   # Azure OpenAI Embeddings
   - id: azure_openai_embeddings
     name: "Azure OpenAI Embeddings"

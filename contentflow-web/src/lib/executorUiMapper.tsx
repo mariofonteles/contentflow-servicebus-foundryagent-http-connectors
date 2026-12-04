@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { ServiceBusInput, ServiceBusOutput } from "@/components/icons/serviceBusIcons";
 import type { ExecutorCatalogDefinition } from "@/types/components";
+import { FoundryAgent } from "@/components/icons/foundryAgentIcon";
 import { TableRow } from "@/components/ui/table";
 
 /**
@@ -50,6 +51,7 @@ const executorUIIconMap: Record<string, React.ReactNode> = {
   "split": <Split className="w-5 h-5" />,
   "table-rows-split": <TableRowsSplit className="w-5 h-5" />,
   "brain": <Brain className="w-5 h-5" />,
+  "foundry-agent": <FoundryAgent className="w-5 h-5" />,
   "square": <Square className="w-5 h-5" />,
   "tag": <Tag className="w-5 h-5" />,
   "smile": <Smile className="w-5 h-5" />,
