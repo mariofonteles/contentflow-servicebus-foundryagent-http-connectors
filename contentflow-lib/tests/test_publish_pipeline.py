@@ -248,6 +248,10 @@ def test_a_valid_file_with_edge_variants_passes(script, tmp_path):
     assert _run(script, FakeApi(), "--file", str(path), "--dry-run") == 0
 
 
+def test_the_sample_pipeline_is_valid(script):
+    sample = Path(__file__).resolve().parents[1] / "samples" / "47-event-triage" / "pipeline.yaml"
+    assert _run(script, FakeApi(), "--file", str(sample), "--dry-run") == 0
+
 
 # ---------------------------------------------------------------------------
 # Dry run
