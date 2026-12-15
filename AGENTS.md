@@ -200,6 +200,8 @@ contentflow-lib/
     ├── 32-parallel-processing/
     ├── 44-conditional-routing/
     ├── 45-service-bus-connector/
+    ├── 46-foundry-agent/
+    ├── 47-event-triage/
     └── 99-assets/          # Sample documents and test data
 ```
 

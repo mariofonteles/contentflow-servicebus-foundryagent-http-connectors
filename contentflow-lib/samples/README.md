@@ -59,6 +59,9 @@ Run them with [`run_patterns.py`](run_patterns.py) (all, or one by name). Shared
 | `28-advanced-batch` | `for_each_content` with conditions, merge and aggregation | Local |
 | `32-parallel-processing` | Parallel AI analysis (fan-out/fan-in) | Azure |
 | `44-conditional-routing` | Classifier + conditional edges with a default target | Azure |
+| `45-service-bus-connector` | Service Bus queue input and output | Azure |
+| `46-foundry-agent` | Versioned Foundry prompt agent kept as a file ("agents as code") | Azure |
+| `47-event-triage` | Event-driven triage: Service Bus, two Foundry agents, conditional evidence branches with `http_request`, join, deterministic guard | Azure |
 
 The matching end-to-end scenarios (with deployment roles and API calls) are in
 [Solution scenarios](../../docs/15-solution-scenarios.md).

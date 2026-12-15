@@ -78,7 +78,7 @@ ContentFlow has three deployable services built on one Python library:
 
 | Component | Path | Runtime | Responsibility |
 |---|---|---|---|
-| Core library | [`contentflow-lib/`](../contentflow-lib/) | Python 3.12+, Agent Framework 1.26 | Pipeline factory (YAML → workflow), 37 catalogued executors, `Content` model, secret resolution and redaction, condition evaluator, connectors |
+| Core library | [`contentflow-lib/`](../contentflow-lib/) | Python 3.12+, Agent Framework 1.26 | Pipeline factory (YAML → workflow), 43 catalogued executors, `Content` model, secret resolution and redaction, condition evaluator, connectors |
 | API | [`contentflow-api/`](../contentflow-api/) | FastAPI on Uvicorn, port 8090 | Entra token validation and roles; pipelines with revisions and approval; executor catalog; vaults; durable execution runner; execution status, events (SSE) and result artifacts; health |
 | Worker | [`contentflow-worker/`](../contentflow-worker/) | Python multiprocessing, health API on port 8099 | Source workers crawl vault inputs on a schedule and enqueue batches; processing workers dequeue and run the pipeline |
 | Web | [`contentflow-web/`](../contentflow-web/) | React 19, Vite 8, Tailwind 4, React Flow (`@xyflow/react`), served by nginx on port 8080 | Pipeline builder (canvas + YAML), templates, executions, vaults; MSAL sign-in; runtime `/config.js` |

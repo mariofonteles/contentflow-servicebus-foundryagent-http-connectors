@@ -40,7 +40,7 @@ AI Foundry (Azure OpenAI and Content Understanding), uses Microsoft Entra ID eve
 
 | Problem | How ContentFlow helps |
 |---|---|
-| Every document-processing project rebuilds the same plumbing (ingest, extract, chunk, call AI, store, monitor) | 37 catalogued executors and templates cover the common steps; projects configure rather than code |
+| Every document-processing project rebuilds the same plumbing (ingest, extract, chunk, call AI, store, monitor) | 43 catalogued executors and templates cover the common steps; projects configure rather than code |
 | AI prototypes don't pass security review | Entra ID on every call, app roles, approval workflow, Key Vault references, private networking, audit events |
 | Business rules for documents change often | Declarative pipelines with revisions; changes go through approval without redeploying code |
 | Heterogeneous formats and sources | Extractors for PDF, Word, PowerPoint, Excel, CSV, web pages; Document Intelligence and Content Understanding for complex layouts |

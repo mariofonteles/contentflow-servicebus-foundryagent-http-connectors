@@ -220,7 +220,7 @@ Examples use `${BLOB_STORAGE_ACCOUNT_NAME}` and `${BLOB_STORAGE_CONTAINER_NAME}`
 
 ## Executor catalog
 
-All 37 executors in [`executor_catalog.yaml`](../contentflow-lib/executor_catalog.yaml). The catalog categories are `input`, `extract`, `analyse`, `transform`, `output`, `control_flow`, `document_set`, `pipeline` and `Utility`; the reference pages group them slightly differently (for example `fan_in_aggregator` is with control flow).
+All 43 executors in [`executor_catalog.yaml`](../contentflow-lib/executor_catalog.yaml). The catalog categories are `input`, `extract`, `analyse`, `transform`, `output`, `control_flow`, `document_set`, `pipeline` and `Utility`; the reference pages group them slightly differently (for example `fan_in_aggregator` is with control flow).
 
 | Type (`type:`) | Display name | Catalog category | Purpose | Reference |
 |---|---|---|---|---|

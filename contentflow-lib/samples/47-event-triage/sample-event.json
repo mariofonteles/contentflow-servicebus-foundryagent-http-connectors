@@ -1,0 +1,10 @@
+{
+  "id": "EVT-20260101-0001",
+  "last_modified": "2026-01-01T09:30:00Z",
+  "title": "Sign-in from an unfamiliar location followed by a new inbox rule",
+  "description": "A sign-in for the account below came from a country that the user has not signed in from before. Four minutes later a rule that forwards mail to an external address was created in the mailbox.",
+  "severity": "medium",
+  "user": "alex.rivera@contoso.example",
+  "hostname": "wks-0142.contoso.example",
+  "ips": ["203.0.113.24"]
+}

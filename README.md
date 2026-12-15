@@ -32,7 +32,7 @@ versioned and approved, and run **on demand** through a durable REST API or **co
 
 ## Key features
 
-- **37 catalogued executors** — PDF, Word, PowerPoint, Excel, CSV, web pages, Azure AI Document Intelligence, Azure
+- **43 catalogued executors** — PDF, Word, PowerPoint, Excel, CSV, web pages, Azure AI Document Intelligence, Azure
   Content Understanding, summarization, entity/keyword extraction, classification, PII and language detection,
   translation, embeddings, chunking, field mapping, document-set comparison, Blob and AI Search outputs
 - **Pipeline builder** — visual canvas and YAML editor, template gallery, schema-driven executor forms

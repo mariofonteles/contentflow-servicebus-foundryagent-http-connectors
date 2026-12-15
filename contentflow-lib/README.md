@@ -1,7 +1,7 @@
 # ContentFlow library
 
 The core Python package: it turns YAML pipeline definitions into Microsoft Agent Framework workflows and runs them
-over `Content` items with 37 catalogued executors (extraction, AI analysis, transformation, outputs, control flow,
+over `Content` items with 43 catalogued executors (extraction, AI analysis, transformation, outputs, control flow,
 document sets). The API and worker embed it; you can also run pipelines directly from Python.
 
 > **Full documentation:** [Pipeline authoring](../docs/06-pipeline-authoring.md) ·
