@@ -1,0 +1,4 @@
+# Shell scripts run in Linux containers and hooks: keep LF line endings on every platform
+# (a Windows checkout with core.autocrlf=true would otherwise build images with CRLF scripts)
+*.sh text eol=lf
+*.envsh text eol=lf
