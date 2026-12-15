@@ -10,6 +10,7 @@ Back to the [executor reference](../07-executor-reference.md) · Related: [Outpu
 - [Table Row Splitter (`table_row_splitter`)](#table-row-splitter-table_row_splitter)
 - [Field Mapper (`field_mapper`)](#field-mapper-field_mapper)
 - [Field Selector (`field_selector`)](#field-selector-field_selector)
+- [Template Renderer (`template_renderer`)](#template-renderer-template_renderer)
 - [GPT-RAG Search Index Document Generator (`gptrag_search_index_document_generator`)](#gpt-rag-search-index-document-generator-gptrag_search_index_document_generator)
 - [Cosmos DB Lookup (`cosmos_db_lookup`)](#cosmos-db-lookup-cosmos_db_lookup)
 - [HTTP Request (`http_request`)](#http-request-http_request)
@@ -303,6 +304,63 @@ pipeline:
 - In `exclude` mode, excluding an object field only removes it if you also exclude its children: list both `"raw_result"` and `"raw_result.*"`. Excluding a nested key inside an object that is otherwise kept (for example `metadata.path`) has no effect — use `include` with the nested paths you want instead. (Both behaviours verified locally.)
 - `keep_id_fields` protects the data keys `id`, `canonical_id` and `source_id` if present; it does not relate to `Content.id`.
 - `conditional_selection` compares values as strings (`equals`, `contains`, …) or checks existence; items that do not meet the condition are left unchanged.
+
+## Template Renderer (`template_renderer`)
+
+**Type:** `template_renderer` · **Catalog category:** `transform` · **Class:** `TemplateRendererExecutor` (ParallelExecutor) · **Source:** [template_renderer_executor.py](../../contentflow-lib/contentflow/executors/template_renderer_executor.py)
+
+Renders a Jinja2 template from the fields of each item and writes the result into an item field, as plain text or
+escaped HTML.
+
+**When to use:** building values that other steps take from item fields: query text (KQL for Log Analytics, a
+Microsoft Graph `$filter`), request bodies, one text block that merges the results of several branches for a model, a
+small deterministic rule after a model step, or a notification body.
+
+**Reads:** every field of `data` (the template's variables are the top-level keys of `data`).
+
+**Writes:** `data.<output_field>` (dotted paths allowed); other fields are unchanged. With `continue_on_error: true`,
+a failed item gets `null` in the output field and the error kind in `<output_field>_error`.
+
+**Safe by default**, because item content is untrusted:
+
+- templates run in Jinja2's `ImmutableSandboxedEnvironment`: unsafe attributes are blocked and item data can't be
+  modified;
+- `template_file` (and `include`/`extends`) are confined to `template_base_dir`, and symbolic links that leave it are
+  refused;
+- `output_format: html` escapes values; escaping protects HTML text and quoted attributes, not `javascript:` or
+  `data:` URLs, or `<script>` and `<style>` blocks;
+- rendered output and content values are never logged; errors give the error kind and the template line only;
+- `strict_undefined` (default `true`) fails on a missing field instead of rendering it empty.
+
+**Common settings** ([semantics](../07-executor-reference.md#common-settings)): `enabled` (`true`), `condition`, `fail_pipeline_on_error` (`true`), `debug_mode` (`false`), `max_concurrent` (`5`), `timeout_secs` (`300`), `continue_on_error` (`false`).
+
+| Setting | Type | Default | Required | Description |
+|---|---|---|---|---|
+| `template` | string | — | no | Inline Jinja2 template rendered against each content item. Content fields are available as variables, plus content_id (the canonical identifier of the item). Required unless Template File is set. With Strict Undefined on, test optional fields with 'is defined'. Supports ${ENV_VAR} syntax. |
+| `template_file` | string | — | no | Template file to render, relative to Template Folder (for example alerts/incident.html). Paths that resolve outside the folder are rejected, and files included or extended by the template must be inside the same folder. The file is read when the executor is created. Set either Template or Template File, not both. Supports ${ENV_VAR} syntax. |
+| `template_base_dir` | string | — | no | Folder that holds the template files (for example a folder mounted into the container). Required when Template File is set. Supports ${ENV_VAR} syntax. |
+| `output_field` | string | `"rendered"` | no | Field in content.data that receives the rendered text. Dot notation (for example email.body) creates intermediate objects. With Continue On Error, a failure message is written to <output_field>_error. Supports ${ENV_VAR} syntax. |
+| `output_format` | string | `"html"` | no | html escapes the output of every expression (default); text does not escape. Supports ${ENV_VAR} syntax. Options: `html`, `text`. |
+| `strict_undefined` | boolean | `true` | no | Fail the render when the template uses a field the content item does not have. When off, missing fields render as empty text. |
+
+**Example — a KQL query with escaped values**
+
+```yaml
+    - id: build_query
+      type: template_renderer
+      settings:
+        output_format: text
+        output_field: query
+        template: |-
+          {%- set user = event.user | replace('\\', '\\\\') | replace('"', '\\"') -%}
+          SigninLogs | where UserPrincipalName =~ "{{ user }}" | take 20
+```
+
+**Notes and gotchas**
+
+- Escape values yourself for the target language when rendering text (KQL, OData, shell): the sandbox protects the
+  worker, not the query.
+- Rendering runs off the event loop, within the step's `timeout_secs`.
 
 ## GPT-RAG Search Index Document Generator (`gptrag_search_index_document_generator`)
 
