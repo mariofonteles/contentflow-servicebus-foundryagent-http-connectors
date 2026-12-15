@@ -6,6 +6,7 @@ from .azure_service_bus_connector import AzureServiceBusConnector
 from .ai_search_connector import AISearchConnector
 from .document_intelligence_connector import DocumentIntelligenceConnector
 from .content_understanding_connector import ContentUnderstandingConnector
+from .foundry_project_connector import FoundryProjectConnector
 # from .cosmos_gremlin_connector import CosmosGremlinConnector
 
 __all__ = [
@@ -15,5 +16,6 @@ __all__ = [
     "AISearchConnector",
     "DocumentIntelligenceConnector",
     "ContentUnderstandingConnector",
+    "FoundryProjectConnector",
     # "CosmosGremlinConnector",
 ]

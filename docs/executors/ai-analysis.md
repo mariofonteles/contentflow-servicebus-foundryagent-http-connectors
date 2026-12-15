@@ -8,6 +8,7 @@ Back to the [executor reference](../07-executor-reference.md) · Related: [Secur
 
 - [How the AI executors work](#how-the-ai-executors-work)
 - [Azure OpenAI Analysis Agent (`azure_openai_agent`)](#azure-openai-analysis-agent-azure_openai_agent)
+- [Foundry Prompt Agent (`foundry_agent`)](#foundry-prompt-agent-foundry_agent)
 - [Azure OpenAI Embeddings (`azure_openai_embeddings`)](#azure-openai-embeddings-azure_openai_embeddings)
 - [Text Summarizer (`text_summarizer`)](#text-summarizer-text_summarizer)
 - [Entity Extraction (`entity_extractor`)](#entity-extraction-entity_extractor)
@@ -122,6 +123,92 @@ Result written to the item:
 - Ask for JSON explicitly in the prompt; `parse_response_as_json` only extracts and parses the outermost `{…}` block (top-level arrays are not supported).
 - Leave `temperature` empty for reasoning models; leave `max_tokens` empty unless you need a hard cap (reasoning tokens count toward it).
 - Prompt text is part of the pipeline definition and goes through revisions and approval like any other change (see [Security](../04-security.md)).
+
+## Foundry Prompt Agent (`foundry_agent`)
+
+**Type:** `foundry_agent` · **Catalog category:** `analyse` · **Class:** `FoundryAgentExecutor` (ParallelExecutor) · **Source:** [foundry_agent_executor.py](../../contentflow-lib/contentflow/executors/foundry_agent_executor.py)
+
+Calls a versioned Microsoft Foundry **prompt agent** for each item. The agent's instructions, model and output format
+belong to the agent definition in the Foundry project, versioned in source control and published with
+[`infra/scripts/publish_foundry_agents.py`](../../infra/scripts/publish_foundry_agents.py); the step only selects the
+agent by name and version, sends the chosen item fields as delimited data blocks, and stores the validated result.
+
+**When to use:** reasoning steps whose prompt and model are owned and versioned in Foundry (classification,
+assessment, triage), especially when the model is reached through an AI gateway as a connected model. For a prompt
+written in the pipeline YAML against a model deployment, use [`azure_openai_agent`](#azure-openai-analysis-agent-azure_openai_agent).
+
+**Reads:** the fields listed in `input_fields` (dot paths into `data`).
+
+**Writes:**
+
+| Field | Value |
+|---|---|
+| `data.<output_field>` (default `agent_output`) | the parsed JSON output, validated against `output_schema` (or the text when JSON parsing is off) |
+| `data.<metadata_field>` (default `agent_run`) | `status`, `response_id`, `agent_name`, `agent_version`, `model`, `input_tokens`, `output_tokens`, `elapsed_ms`, `attempts`, `error` |
+
+**Behaviour.** Each item is one stateless Responses request with an `agent_reference`, authenticated with the workload
+identity. Item fields are sent as delimited JSON data blocks after the optional fixed `prompt`, never as instructions.
+Throttling, server, timeout and connection errors are retried (`max_retries`, with back-off), and an output that is
+not valid JSON or breaks `output_schema` is requested again up to `max_output_retries` times, all within `timeout_secs`.
+Approval requests and client-side tool calls from the agent fail the item (nothing is approved or executed). Prompt,
+data and output are never logged, and errors never carry the original exception or content. With
+`continue_on_error: true` a failure is recorded in `data.<metadata_field>` and the batch continues;
+`fail_pipeline_on_error: false` together with `continue_on_error: false` is rejected when the step is created.
+
+**Common settings** ([semantics](../07-executor-reference.md#common-settings)): `enabled` (`true`), `condition`, `fail_pipeline_on_error` (`true`), `debug_mode` (`false`), `max_concurrent` (`3`), `timeout_secs` (`600`), `continue_on_error` (`false`).
+
+| Setting | Type | Default | Required | Description |
+|---|---|---|---|---|
+| `project_endpoint` | string | — | **yes** | Microsoft Foundry project endpoint, for example https://<account>.services.ai.azure.com/api/projects/<project>. Supports ${ENV_VAR}. Authentication uses the default Azure credential (managed identity in Azure); no key is accepted |
+| `agent_name` | string | — | **yes** | Name of the prompt agent in the Foundry project (letters, digits, and hyphens; up to 63 characters) |
+| `agent_version` | string | — | no | Agent version to invoke. Pin a version for reproducible behavior; when empty the service default (latest released version) is used and one warning is logged |
+| `prompt` | string | — | no | Optional fixed text placed before the data. Instructions belong to the agent definition, not to the pipeline |
+| `input_fields` | object | — | **yes** | Content fields sent to the agent as data blocks: a list of dotted paths in the content data (each path is the block label) or a mapping of label to path. Labels use letters, digits, underscore, dot, and hyphen (up to 64 characters) |
+| `output_schema` | object | — | no | Optional JSON schema the agent output must match. Non-conforming output is retried (Max Output Retries) and then fails the item; it is never stored. Only local $ref references (starting with #) are allowed: remote or file schemas are never fetched |
+| `parse_response_as_json` | boolean | — | no | Parse the agent response as JSON. When not set, JSON parsing applies if an output schema is set; false with an output schema is rejected |
+| `max_output_retries` | integer | `1` | no | Extra requests when the output is not valid JSON or does not match the output schema Range: 0–5. |
+| `output_field` | string | `"agent_output"` | no | Content data field that receives the validated agent output |
+| `metadata_field` | string | `"agent_run"` | no | Content data field that receives the run metadata (status, response ID, agent name and version, model, token counts, elapsed milliseconds, attempts, error) |
+| `timeout_seconds` | integer | `120` | no | Timeout of one request to the agent in seconds. Must fit in the per-item time budget (Timeout Seconds Per Item) with a 5 second margin Minimum: 1. |
+| `max_retries` | integer | `3` | no | Maximum retries for throttling, server errors, timeouts, and connection errors. Client errors are never retried Range: 0–10. |
+| `retry_backoff_seconds` | number | `1` | no | Seconds to wait before the first retry; a retry-after hint from the service is honored up to 60 seconds Minimum: 0. |
+| `retry_backoff_factor` | number | `2` | no | Factor to multiply the wait time for each further retry Minimum: 1. |
+
+**Azure prerequisites:** the workload identity needs a role that allows invoking agents on the Foundry project (for
+example **Azure AI User**, which the deployment grants on its own Foundry account). The agent must exist in the
+project: publish the definitions first (`publish_foundry_agents.py --dry-run` validates them offline).
+
+**Example**
+
+```yaml
+    - id: triage
+      type: foundry_agent
+      settings:
+        project_endpoint: "${FOUNDRY_PROJECT_ENDPOINT}"
+        agent_name: content-triage
+        agent_version: "3"
+        prompt: "Triage the report in the data blocks."
+        input_fields:
+          title: report.title
+          text: report.text
+        output_schema:
+          type: object
+          properties:
+            severity: {type: string, enum: [low, medium, high]}
+            rationale: {type: string}
+          required: [severity, rationale]
+          additionalProperties: false
+        output_field: triage
+```
+
+**Notes and gotchas**
+
+- **Pin `agent_version`.** Without it the service uses the latest version and the step logs a warning.
+- **Logging.** Do not enable `AZURE_AI_PROJECTS_CONSOLE_LOGGING`, DEBUG logging of the `openai` logger or
+  `OPENAI_LOG=debug` in production: they print request and response bodies.
+- **Tools.** Service-side tools of the agent run in Foundry; when one fails, the service fails the whole response and
+  the item fails. Prefer collecting data in pipeline steps and passing it as input fields.
+- A runnable example with an agent definition is in [`samples/46-foundry-agent`](../../contentflow-lib/samples/46-foundry-agent/README.md).
 
 ## Azure OpenAI Embeddings (`azure_openai_embeddings`)
 

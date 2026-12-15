@@ -60,6 +60,7 @@ infra/
 │   ├── .terraform.lock.hcl          # Provider versions and checksums
 │   └── modules/                     # One module per Azure service (see terraform/README.md)
 └── scripts/
+    ├── publish_foundry_agents.py    # Publish Foundry prompt agent definitions (YAML/JSON) as new agent versions
     ├── deployment_prereqs.py        # preprovision: validates mode inputs, pins the provider, generates the jumpbox password
     ├── entra_app_registrations.py   # pre/postprovision: Entra app registrations, roles, redirect URIs
     ├── finalize_deployment.py       # postdeploy: first deployment re-provisions to apply replicas and probes
