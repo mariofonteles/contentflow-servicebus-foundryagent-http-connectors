@@ -8,6 +8,7 @@ Back to the [executor reference](../07-executor-reference.md) · Related: [Trans
 
 - [Azure Blob Output (`azure_blob_output`)](#azure-blob-output-azure_blob_output)
 - [AI Search Index Output (`ai_search_index_output`)](#ai-search-index-output-ai_search_index_output)
+- [Azure Service Bus Output (`azure_service_bus_output`)](#azure-service-bus-output-azure_service_bus_output)
 - [Output design checklist](#output-design-checklist)
 
 ## Azure Blob Output (`azure_blob_output`)
@@ -237,6 +238,63 @@ pipeline:
 - `chunk_iterator_field` is a top-level key (no dot paths). In chunk mode `add_timestamp` is not applied.
 - `timeout_secs` (catalog default 30 s) bounds indexing of one item including all its batches and retries; raise it for items with many chunks.
 - A partial success response (HTTP 207) is treated as a failure for the whole batch and retried.
+
+## Azure Service Bus Output (`azure_service_bus_output`)
+
+**Type:** `azure_service_bus_output` · **Catalog category:** `output` · **Class:** `AzureServiceBusOutputExecutor` (ParallelExecutor) · **Source:** [azure_service_bus_output_executor.py](../../contentflow-lib/contentflow/executors/azure_service_bus_output_executor.py)
+
+Publishes one message per item to an Azure Service Bus queue or topic, as plain JSON or a CloudEvents envelope, so downstream systems (a Logic App, another pipeline, any consumer) receive the pipeline's results.
+
+**When to use:** returning results of event-driven pipelines, and handing work to another system asynchronously.
+
+**Reads:** `data.<content_field>` (the whole `data` when not set) and the fields named in the templates and `application_property_fields`.
+
+**Writes:** `summary_data.service_bus_output`: `entity`, `message_id`, `status` and `sent_at` of the message sent for the item.
+
+The message ID is deterministic (`message_id_template`, default `{id.unique_id}-{executor_id}`), so a repeated run of the same item sends the same ID and the queue's duplicate detection discards it. Subject, correlation ID and session ID come from templates or fields; time to live and application properties are optional.
+
+**Common settings** ([semantics](../07-executor-reference.md#common-settings)): `enabled` (`true`), `condition`, `fail_pipeline_on_error` (`true`), `debug_mode` (`false`), `max_concurrent` (`3`), `timeout_secs` (`60`), `continue_on_error` (`true`).
+
+| Setting | Type | Default | Required | Description |
+|---|---|---|---|---|
+| `fully_qualified_namespace` | string | — | no | Namespace name, host name or endpoint (for example 'contoso' or 'contoso.servicebus.windows.net'). Supports ${ENV_VAR}. Required unless the credential type is connection_string. |
+| `credential_type` | string | `"default_azure_credential"` | no | Credential used to connect. default_azure_credential uses the ContentFlow managed identity. Options: `default_azure_credential`, `connection_string`. |
+| `connection_string` | string | — | no | Service Bus connection string (credential type connection_string only). Prefer ${ENV_VAR}; managed identity is recommended. |
+| `transport_type` | string | `"amqp"` | no | AMQP over TCP (port 5671) or AMQP over WebSockets (port 443) Options: `amqp`, `amqp_over_websocket`. |
+| `entity_name` | string | — | **yes** | Queue or topic to send to. Supports ${ENV_VAR}. |
+| `message_format` | string | `"json"` | no | json sends the content as the message body; cloudevents wraps it in a structured CloudEvents 1.0 envelope Options: `json`, `cloudevents`. |
+| `content_field` | string | — | no | Dot path in the content data of the value to send (empty = the entire Content item) |
+| `message_id_template` | string | `"{id.unique_id}-{executor_id}"` | no | Message ID pattern, deterministic per item (supports {id.unique_id}, {id.canonical_id}, {executor_id} and content {field} paths) |
+| `subject_template` | string | — | no | Message subject pattern (same placeholders as the message ID template) |
+| `correlation_id_field` | string | — | no | Dot path in the content data (then summary data) of the correlation ID |
+| `session_id_template` | string | — | no | Session ID pattern. Only for queues or topics with sessions enabled. |
+| `application_properties` | object | — | no | Static application properties added to every message |
+| `application_property_fields` | string | — | no | Content fields to add as application properties, comma separated dot paths (dots become underscores in the property name) |
+| `time_to_live_seconds` | integer | — | no | Message time to live (empty = the entity default) Minimum: 1. |
+| `cloudevent_type` | string | `"contentflow.content.processed"` | no | CloudEvents 'type' attribute (message format cloudevents) |
+| `cloudevent_source` | string | `"/contentflow/{executor_id}"` | no | CloudEvents 'source' attribute pattern (message format cloudevents) |
+
+**Azure prerequisites:** the workload identity needs **Azure Service Bus Data Sender** on the namespace or entity (the connector deployment grants it on its namespace).
+
+**Example**
+
+```yaml
+    - id: publish
+      type: azure_service_bus_output
+      settings:
+        fully_qualified_namespace: "${SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE}"
+        entity_name: "${SERVICE_BUS_OUTPUT_QUEUE_NAME}"
+        message_format: json
+        content_field: result
+        correlation_id_field: event.id
+        message_id_template: "{id.unique_id}"
+        subject_template: "{result.decision}"
+```
+
+**Notes and gotchas**
+
+- Message IDs must not exceed 128 characters; keep templates short (the input message ID, `{id.unique_id}`, always fits).
+- Consumers should still be idempotent by message ID: duplicate detection works only within the queue's window.
 
 ## Output design checklist
 

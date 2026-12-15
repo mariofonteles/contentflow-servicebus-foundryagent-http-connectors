@@ -246,6 +246,36 @@ az storage blob metadata update --auth-mode login --account-name <storage-accoun
   --container-name <container> --name <path/to/document.pdf> --metadata reprocess=$(date +%s)
 ```
 
+### Idempotent intake and input executor hooks
+
+Queue-based inputs such as [`azure_service_bus_input`](executors/input.md#azure-service-bus-input-azure_service_bus_input)
+deliver at least once: a producer retries, a message comes back after a lost lock, or the same event is sent again as
+a new message. Three optional `InputExecutor` members let the source worker handle that; they do nothing by default,
+so the blob discovery executor is unaffected:
+
+| Member | Called | Purpose |
+|---|---|---|
+| `idempotency_key(content)` | for each discovered item, before the task is queued | Returns the item's key, or `None` (default: no claim) |
+| `acknowledge_batch(batch, succeeded, error)` | after each batch is handed off, or fails to be | Settle the source: complete the messages, or abandon them for redelivery |
+| `end_crawl()` | once per crawl, in a `finally` block, also when the crawl fails or is stopped | Release receivers and abandon unsettled messages |
+
+**Claims.** Before it queues a batch, the source worker claims each item's key in the Cosmos DB container
+`content_idempotency` (document id: a SHA-256 hash of the pipeline id and the key, so key values are never stored).
+An item whose key is completed, or claimed by a run still in progress, starts no execution: it is acknowledged with its
+batch and listed in one `completed` vault execution record that says how many duplicates were skipped. The claims of
+the queued items travel with the task:
+
+- the processing worker marks them completed when the run completes (kept for the input's
+  `idempotency_retention_seconds`, 7 days by default);
+- it releases them when the run ends `failed` or `skipped`, or when the task is moved to the poison queue, so the
+  event can be sent again; claims are kept while a failing task is retried;
+- a claim whose run never ends (for example a stopped worker) stops blocking its key after the input's
+  `idempotency_lease_seconds` (1 hour by default), and one worker takes it over (ETag-conditional).
+
+Hook errors are logged and never stop a crawl. If the claim container is missing, the batch is handed back to its
+source (for Service Bus, redelivered and dead-lettered after the queue's maximum delivery count); provision the
+infrastructure so the container exists.
+
 ## Queue message model
 
 The source worker sends messages to the Storage queue (`STORAGE_WORKER_QUEUE_NAME`, default
@@ -396,6 +426,7 @@ error and the content identifiers. Create the poison queue if you want to inspec
 | Cosmos DB | `vault_executions` | Worker | One record per queued batch, one `skipped` record per vault and distinct skip condition, and at most one failed-discovery record per vault per polling interval |
 | Cosmos DB | `vault_exec_locks` | Worker | Per-pipeline discovery locks |
 | Cosmos DB | `vault_crawl_checkpoints` | Worker | Incremental crawl checkpoints and last-crawl summaries |
+| Cosmos DB | `content_idempotency` | Worker | Idempotency claims of input keys ([idempotent intake](#idempotent-intake-and-input-executor-hooks)); each claim sets its own `ttl` |
 | Storage queue | `contentflow-execution-requests` | Worker | Discovery → processing hand-off |
 | Storage queue | `contentflow-execution-requests-poison` (optional) | Worker | Dead-lettered messages, only if you create the queue |
 | Blob Storage | `content` | Users, executors | Default source and output container |
@@ -403,7 +434,8 @@ error and the content identifiers. Create the poison queue if you want to inspec
 All containers are created by the Bicep template with partition key `/id`. `pipeline_executions` and
 `vault_executions` have a default TTL of `EXECUTION_RETENTION_DAYS` (90 days by default; `0` disables it), so vault
 execution records expire automatically. They're also deleted when the vault is deleted. `vault_exec_locks` has a
-default TTL of `-1`, which enables the per-document `ttl` the worker sets on locks. Crawls that find nothing add no
+default TTL of `-1`, which enables the per-document `ttl` the worker sets on locks; so does `content_idempotency`
+for the claims. Crawls that find nothing add no
 records, so the number of records follows the number of discovered batches rather than the polling interval. See
 [Operations](11-operations.md).
 

@@ -167,7 +167,7 @@ contentflow-lib/
 ├── README.md
 ├── contentflow/            # Main library package
 │   ├── __init__.py
-│   ├── connectors/         # Azure service connectors (Blob, Search, AI)
+│   ├── connectors/         # Azure service connectors (Blob, Search, AI, Service Bus)
 │   ├── executors/          # 40+ executor implementations
 │   ├── models/             # Content model and data structures
 │   ├── pipeline/           # Pipeline engine and orchestration
@@ -199,6 +199,7 @@ contentflow-lib/
     ├── 28-advanced-batch/
     ├── 32-parallel-processing/
     ├── 44-conditional-routing/
+    ├── 45-service-bus-connector/
     └── 99-assets/          # Sample documents and test data
 ```
 

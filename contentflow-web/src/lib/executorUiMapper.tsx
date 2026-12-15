@@ -14,6 +14,7 @@ import {
   TextSearch, Map,
   Repeat
 } from "lucide-react";
+import { ServiceBusInput, ServiceBusOutput } from "@/components/icons/serviceBusIcons";
 import type { ExecutorCatalogDefinition } from "@/types/components";
 import { TableRow } from "@/components/ui/table";
 
@@ -39,6 +40,8 @@ const defaultUI = {
 const executorUIIconMap: Record<string, React.ReactNode> = {
   
   "download": <Download className="w-5 h-5" />,
+  "service-bus-input": <ServiceBusInput className="w-5 h-5" />,
+  "service-bus-output": <ServiceBusOutput className="w-5 h-5" />,
   "cloud": <Cloud className="w-5 h-5" />,
   "file-text": <FileText className="w-5 h-5" />,
   "file-spreadsheet": <FileSpreadsheet className="w-5 h-5" />,

@@ -482,3 +482,44 @@ variable "alert_email" {
   type        = string
   default     = ""
 }
+
+# ========== SERVICE BUS CONNECTOR (OPTIONAL) ==========
+variable "enable_service_bus" {
+  description = "Deploy a Service Bus namespace with input and output queues for the Service Bus connector (azd: ENABLE_SERVICE_BUS)"
+  type        = bool
+  default     = false
+}
+
+variable "service_bus_sku" {
+  description = "Service Bus SKU. Empty selects Standard in basic mode and Premium in private mode (private endpoints require Premium)."
+  type        = string
+  default     = ""
+  validation {
+    condition     = contains(["", "Standard", "Premium"], var.service_bus_sku)
+    error_message = "service_bus_sku must be empty, Standard or Premium."
+  }
+}
+
+variable "service_bus_input_queue_name" {
+  description = "Queue that input pipelines read from"
+  type        = string
+  default     = "contentflow-input"
+}
+
+variable "service_bus_output_queue_name" {
+  description = "Queue that output executors publish to"
+  type        = string
+  default     = "contentflow-output"
+}
+
+variable "service_bus_duplicate_detection" {
+  description = "Create the queues with duplicate detection. Set it before the queues are created: changing it replaces the queues and their messages."
+  type        = bool
+  default     = true
+}
+
+variable "service_bus_duplicate_detection_window" {
+  description = "Duplicate detection window, an ISO 8601 duration from 20 seconds to 7 days (for example PT10M)"
+  type        = string
+  default     = "PT10M"
+}

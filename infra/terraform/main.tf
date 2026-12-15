@@ -45,6 +45,7 @@ locals {
     vnet           = "vnet-${local.resource_token}"
     hub_vnet       = "vnet-hub-${local.resource_token}"
     jumpbox        = "vm-jump-${substr(local.resource_token, 0, 6)}"
+    service_bus    = "sb-${local.resource_token}"
   }
 
   tags = {
@@ -67,7 +68,12 @@ locals {
     vault_exec_locks        = { partition_key = "/id", default_ttl = -1 }
     vault_crawl_checkpoints = { partition_key = "/id" }
     vault_executions        = { partition_key = "/id", default_ttl = local.execution_ttl }
+    # Idempotency claims of input keys (Service Bus messages); every claim sets its own ttl
+    content_idempotency = { partition_key = "/id", default_ttl = -1 }
   }
+
+  # Service Bus: Premium in private mode (private endpoints are not available on Standard)
+  service_bus_sku = var.service_bus_sku != "" ? var.service_bus_sku : (local.is_private ? "Premium" : "Standard")
 }
 
 resource "azurerm_resource_group" "main" {
@@ -219,4 +225,22 @@ module "ai_foundry" {
     module.private_dns[0].zone_ids.openai,
     module.private_dns[0].zone_ids.ai_services,
   ] : []
+}
+
+# ========== SERVICE BUS (OPTIONAL) ==========
+module "service_bus" {
+  count                                   = var.enable_service_bus ? 1 : 0
+  source                                  = "./modules/service-bus"
+  name                                    = local.names.service_bus
+  location                                = var.location
+  resource_group_name                     = azurerm_resource_group.main.name
+  tags                                    = local.tags
+  sku                                     = local.service_bus_sku
+  public_network_access_enabled           = local.public_access
+  input_queue_name                        = var.service_bus_input_queue_name
+  output_queue_name                       = var.service_bus_output_queue_name
+  requires_duplicate_detection            = var.service_bus_duplicate_detection
+  duplicate_detection_history_time_window = var.service_bus_duplicate_detection_window
+  data_role_principal_ids                 = local.workload_principal
+  deployer_principal_id                   = var.principal_id
 }

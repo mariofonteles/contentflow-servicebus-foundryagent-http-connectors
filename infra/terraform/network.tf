@@ -89,7 +89,7 @@ resource "azapi_resource" "workload_to_hub_peering" {
 # ---------- Private DNS (private mode) ----------
 locals {
   # Public cloud zone names
-  private_dns_zone_names = {
+  base_private_dns_zone_names = {
     blob               = "privatelink.blob.core.windows.net"
     queue              = "privatelink.queue.core.windows.net"
     cosmos             = "privatelink.documents.azure.com"
@@ -100,6 +100,9 @@ locals {
     openai             = "privatelink.openai.azure.com"
     ai_services        = "privatelink.services.ai.azure.com"
   }
+  # The Service Bus zone only when the connector is enabled
+  private_dns_zone_names = merge(local.base_private_dns_zone_names,
+  var.enable_service_bus ? { service_bus = "privatelink.servicebus.windows.net" } : {})
   reuse_private_dns_zones = local.is_private && var.existing_private_dns_zones_resource_group_id != ""
 
   workload_vnet_link = { workload = { id = local.vnet_id, name = local.vnet_name } }
@@ -123,14 +126,16 @@ module "private_dns" {
 
 # ---------- Private endpoints (private mode; AI Foundry's endpoint is in its module) ----------
 locals {
-  private_endpoints = local.is_private ? {
+  private_endpoints = local.is_private ? merge({
     "${local.names.storage}-blob"  = { resource_id = module.storage.id, group = "blob", zone = "blob" }
     "${local.names.storage}-queue" = { resource_id = module.storage.id, group = "queue", zone = "queue" }
     (local.names.cosmos)           = { resource_id = module.cosmos.id, group = "Sql", zone = "cosmos" }
     (local.names.app_config)       = { resource_id = module.app_config.id, group = "configurationStores", zone = "app_config" }
     (local.names.key_vault)        = { resource_id = module.key_vault.id, group = "vault", zone = "key_vault" }
     (local.names.registry)         = { resource_id = module.container_registry.id, group = "registry", zone = "container_registry" }
-  } : {}
+    }, var.enable_service_bus ? {
+    (local.names.service_bus) = { resource_id = module.service_bus[0].id, group = "namespace", zone = "service_bus" }
+  } : {}) : {}
 }
 
 resource "azurerm_private_endpoint" "this" {

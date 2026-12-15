@@ -51,6 +51,7 @@ infra/
 │       ├── container-registry.bicep, cosmos.bicep, storage.bicep, key-vault.bicep
 │       ├── app-config-store.bicep, app-config-store-keys.bicep, ai-foundry.bicep
 │       ├── log-analytics-ws.bicep, app-insights.bicep, alerts.bicep, user-assigned-identity.bicep
+│       └── service-bus.bicep   # Optional Service Bus connector (ENABLE_SERVICE_BUS)
 ├── terraform/
 │   ├── main.tf, network.tf, apps.tf # Root configuration: core services, networking, Container Apps
 │   ├── variables.tf, outputs.tf     # Inputs and the azd outputs (same names as Bicep)
@@ -61,7 +62,8 @@ infra/
 └── scripts/
     ├── deployment_prereqs.py        # preprovision: validates mode inputs, pins the provider, generates the jumpbox password
     ├── entra_app_registrations.py   # pre/postprovision: Entra app registrations, roles, redirect URIs
-    └── finalize_deployment.py       # postdeploy: first deployment re-provisions to apply replicas and probes
+    ├── finalize_deployment.py       # postdeploy: first deployment re-provisions to apply replicas and probes
+    └── send_service_bus_message.py  # Send a JSON file to a Service Bus queue (testing the connector)
 ```
 
 Hooks are wired in [`azure.yaml`](../azure.yaml); see [What `azd up` does](../docs/03-deployment-guide.md#what-azd-up-does).

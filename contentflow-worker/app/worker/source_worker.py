@@ -9,6 +9,8 @@ This module implements the InputSourceWorker that:
 - Uses a renewed, ownership-checked distributed lock to prevent concurrent crawls of a pipeline
 - Executes the pipeline's input executor from the last crawl checkpoint
 - Creates one content processing task per discovered batch and sends it to the processing queue
+- Claims the idempotency keys of inputs that return them (InputExecutor.idempotency_key), so each key is
+  processed once per pipeline, and reports each hand-off to the input executor (acknowledge_batch, end_crawl)
 - Advances the checkpoint only when a crawl completed and every batch was queued, to the crawl start
   (whole second) minus CHECKPOINT_OVERLAP_SECONDS, and remembers the items queued inside that overlap
   window so the next crawl doesn't queue them again
@@ -42,6 +44,7 @@ from contentflow.models import Content
 from contentflow.executors import ExecutorRegistry
 from contentflow.utils import get_azure_credential, make_safe_json, redact_text
 
+from app.idempotency import IdempotencyStore, keyed_items
 from app.models import ContentProcessingTask, TaskPriority
 from app.pipeline_definition import (
     SKIP_NO_INPUT,
@@ -158,6 +161,8 @@ class InputSourceWorker:
         self.queue_client: Optional[TaskQueueClient] = None
         self.cosmos_client: Optional[CosmosClient] = None
         self.executor_registry: Optional[ExecutorRegistry] = None
+        # Claim store for inputs that return idempotency keys (created on first use)
+        self._idempotency: Optional[IdempotencyStore] = None
         
         # Scheduling: Track next execution time for each pipeline
         # Key: pipeline_id, Value: next_execution_time (datetime)
@@ -590,6 +595,8 @@ class InputSourceWorker:
         
         status, error = CRAWL_COMPLETED, None
         items_queued = batches_queued = batches_failed = duplicates = 0
+        # Items whose idempotency key was already processed, or is claimed by a run in progress
+        keys_already_claimed = 0
         crawl_id = f"crawl_{uuid.uuid4().hex[:12]}"
         settings = apply_execution_values(input_executor_config.get('settings') or {}, crawl_id, pipeline_id)
         
@@ -597,6 +604,7 @@ class InputSourceWorker:
             if key_and_time is not None and key_and_time[1] > new_checkpoint:
                 boundary[key_and_time[0]] = key_and_time[1]
         
+        executor = None
         try:
             executor = self._create_executor(input_executor_config.get('type'), executor_id, settings)
             if not executor or not isinstance(executor, InputExecutor):
@@ -625,18 +633,38 @@ class InputSourceWorker:
                         else:
                             fresh.append(item)
                     
-                    # Content may have been retrieved from the source but filtered out by the input executor
+                    # Content may have been retrieved from the source but filtered out by the input executor.
+                    # Items whose idempotency key is completed, or claimed by a run in progress, start no
+                    # execution; the claims of the others are released when the hand-off fails.
+                    batch_error: Optional[Exception] = None
                     if fresh:
+                        execution_id = self._create_execution_id()
+                        claims: List[str] = []
                         try:
-                            self._create_processing_task(pipeline, runnable, fresh, executor_id)
-                            batches_queued += 1
-                            items_queued += len(fresh)
+                            to_process, claims, already_claimed = self._claim_items(pipeline_id, executor, fresh, execution_id)
+                            if already_claimed:
+                                keys_already_claimed += len(already_claimed)
+                                self._record_duplicates_skipped(pipeline, runnable, already_claimed)
+                            if to_process:
+                                self._create_processing_task(
+                                    pipeline, runnable, to_process, executor_id,
+                                    execution_id=execution_id,
+                                    idempotency_record_ids=claims,
+                                    idempotency_retention_seconds=getattr(executor, "idempotency_retention_seconds", None),
+                                )
+                                batches_queued += 1
+                                items_queued += len(to_process)
                             for item in fresh:
                                 remember(_boundary_key(item))
                         except Exception as e:
                             batches_failed += 1
+                            batch_error = e
                             error = _truncate(f"Failed to queue a batch of {len(fresh)} item(s): {e}")
                             logger.error(f"{self.name}: {error}")
+                            self._release_claims(claims, execution_id)
+                    
+                    # Queue-based inputs settle their messages only once the batch is handed off
+                    await self._acknowledge_batch(executor, content_items, batch_error)
                     
                     if self.stop_event.is_set():
                         status, error = CRAWL_INTERRUPTED, "Worker stopped during the crawl"
@@ -646,6 +674,9 @@ class InputSourceWorker:
             logger.error(f"{self.name}: crawl of pipeline '{pipeline_name}' failed: {error}")
             logger.debug(traceback.format_exc())
             self._create_failed_execution_record(pipeline_id, pipeline_name, error, interval, runnable.revision)
+        finally:
+            # Release the input executor's source resources (for example abandon unsettled messages)
+            await self._end_crawl(executor)
         
         if status == CRAWL_COMPLETED and batches_failed:
             status = CRAWL_INCOMPLETE
@@ -654,6 +685,8 @@ class InputSourceWorker:
             f"{self.name}: crawl of '{pipeline_name}' {status}: queued {batches_queued} batch(es) "
             f"with {items_queued} item(s), {batches_failed} batch(es) failed, "
             f"{duplicates} item(s) already queued by the previous crawl"
+            + (f", {keys_already_claimed} item(s) with an idempotency key already processed or in progress"
+               if keys_already_claimed else "")
         )
         
         # Only a complete crawl advances the checkpoint; otherwise the next crawl starts from the old one
@@ -723,10 +756,13 @@ class InputSourceWorker:
         pipeline: Dict[str, Any],
         runnable: RunnableDefinition,
         content: List[Content],
-        executed_input_executor: str
+        executed_input_executor: str,
+        execution_id: Optional[str] = None,
+        idempotency_record_ids: Optional[List[str]] = None,
+        idempotency_retention_seconds: Optional[int] = None,
     ):
         """Create the vault execution record and queue a content processing task"""
-        execution_id = self._create_execution_id()
+        execution_id = execution_id or self._create_execution_id()
         vault_id = self.pipeline_vaults.get(pipeline['id'], None)
         
         processing_task = ContentProcessingTask(
@@ -739,6 +775,8 @@ class InputSourceWorker:
             execution_id=execution_id,
             content=content,
             executed_input_executor=executed_input_executor,  # Mark which executor was already run
+            idempotency_record_ids=list(idempotency_record_ids or []),
+            idempotency_retention_seconds=idempotency_retention_seconds,
             max_retries=self.settings.MAX_TASK_RETRIES
         )
         
@@ -783,6 +821,91 @@ class InputSourceWorker:
         }
         self._container(self.settings.COSMOS_DB_CONTAINER_VAULT_EXECUTIONS).create_item(execution)
         logger.debug(f"{self.name} created execution record {execution_id}")
+    
+    # region input executor hooks and idempotent intake
+    
+    async def _acknowledge_batch(self, executor: Optional[InputExecutor], content_items: List[Content],
+                                 error: Optional[Exception]):
+        """Tell the input executor whether the batch was handed off; hook errors never break the crawl."""
+        if executor is None:
+            return
+        try:
+            if error is None:
+                await executor.acknowledge_batch(content_items, True)
+            else:
+                await executor.acknowledge_batch(content_items, False, str(error))
+        except Exception as e:
+            logger.error(f"{self.name}: acknowledge_batch hook of {executor.id} failed: {_truncate(str(e))}")
+    
+    async def _end_crawl(self, executor: Optional[InputExecutor]):
+        """Call the input executor's end_crawl hook once the crawl is over; errors are logged only."""
+        if executor is None:
+            return
+        try:
+            await executor.end_crawl()
+        except Exception as e:
+            logger.error(f"{self.name}: end_crawl hook of {executor.id} failed: {_truncate(str(e))}")
+    
+    def _idempotency_store(self) -> IdempotencyStore:
+        if self._idempotency is None:
+            name = self.settings.COSMOS_DB_CONTAINER_IDEMPOTENCY
+            self._idempotency = IdempotencyStore(self._container(name), name, self.identity)
+        return self._idempotency
+    
+    def _claim_items(self, pipeline_id: str, executor: InputExecutor, items: List[Content], execution_id: str):
+        """
+        Claim the idempotency keys of a batch for an execution.
+        
+        Returns (items to process, claim record ids, items whose key is already claimed). Items without a
+        key (inputs that do not return one) are processed as before, without any store access. On a store
+        error the claims taken so far are released and the error is raised, so the batch is handed back.
+        """
+        keyed = keyed_items(executor, items)
+        if all(key is None for _, key in keyed):
+            return list(items), [], []
+        
+        store = self._idempotency_store()
+        lease = getattr(executor, "idempotency_lease_seconds", InputExecutor.idempotency_lease_seconds)
+        to_process: List[Content] = []
+        claims: List[str] = []
+        already_claimed: List[Content] = []
+        try:
+            for item, key in keyed:
+                if key is None:
+                    to_process.append(item)
+                    continue
+                claim = store.claim(pipeline_id, key, execution_id, lease)
+                if claim is None:
+                    already_claimed.append(item)
+                else:
+                    claims.append(claim)
+                    to_process.append(item)
+        except Exception:
+            store.release(claims, execution_id)
+            raise
+        return to_process, claims, already_claimed
+    
+    def _release_claims(self, claims: List[str], execution_id: str):
+        if claims:
+            self._idempotency_store().release(claims, execution_id)
+    
+    def _record_duplicates_skipped(self, pipeline: Dict[str, Any], runnable: RunnableDefinition,
+                                   items: List[Content]):
+        """Record skipped duplicates as a completed vault execution, so they are visible; errors are logged only."""
+        self._create_status_record(
+            record_id=self._create_execution_id(),
+            pipeline_id=pipeline.get("id"),
+            pipeline_name=pipeline.get("name"),
+            status_message=(f"Skipped {len(items)} duplicate item(s): their idempotency key was already processed, "
+                            "or is in progress in another run"),
+            error=None,
+            revision=runnable.revision,
+            status="completed",
+            content=[{"id": item.id.model_dump()} for item in items],
+            number_of_items=len(items),
+        )
+    
+    # endregion
     
     def _create_status_record(
         self,

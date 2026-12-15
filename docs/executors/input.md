@@ -11,6 +11,7 @@ Back to the [executor reference](../07-executor-reference.md) · Related: [Pipel
 - [Azure Blob Content Retriever (`azure_blob_content_retriever`)](#azure-blob-content-retriever-azure_blob_content_retriever)
 - [Content Retriever (`content_retriever`)](#content-retriever-content_retriever)
 - [Web Scraper (`web_scraper`)](#web-scraper-web_scraper)
+- [Azure Service Bus Input (`azure_service_bus_input`)](#azure-service-bus-input-azure_service_bus_input)
 
 ## Choosing an input pattern
 
@@ -21,6 +22,7 @@ Back to the [executor reference](../07-executor-reference.md) · Related: [Pipel
 | Batch run over a prefix, triggered through the API | `azure_blob_input_discovery` → `azure_blob_content_retriever` | Discovery ignores its input and lists the container, so the request can carry no content. Use `${inputs.<name>}` for the prefix. |
 | Local development with files on disk | `content_retriever` with `source_type: local_file` items | Reads local paths; the hosted API only accepts `azure_blob` items by default. |
 | Public web content | `web_scraper` | Headless Chromium crawl; produces one item per page. |
+| Event-driven vault pipeline started by queue messages | `azure_service_bus_input` | Implements the `InputExecutor` crawl contract with peek-lock settlement: a message is completed only after its batch is queued, and each message (or business key) is processed once per pipeline. |
 
 > [!IMPORTANT]
 > Downloaded files are written to `temp_folder` — by default `<system temp dir>/contentflow` (`/tmp/contentflow` in the containers, writable by the non-root user) — with a unique name per item, and are **deleted when the pipeline run ends** (set `cleanup_temp_files: false` to keep them, for example while debugging locally). `data.temp_file_path` is therefore only meaningful during the run. Container local storage is ephemeral; plan for the size of the largest batch.
@@ -352,3 +354,92 @@ To let callers choose the URL at run time, declare a parameter: `start_urls: "${
 - `screenshot_save_to_file` writes to the container's local disk; prefer base64 or write the item to Blob Storage.
 - The executor does not read `robots.txt`. Confirm the customer has the right to crawl the target site.
 - Do not use `web_scraper` as the first step of a vault pipeline: the worker requires an `InputExecutor` and will record a failed execution.
+
+## Azure Service Bus Input (`azure_service_bus_input`)
+
+**Type:** `azure_service_bus_input` · **Catalog category:** `input` · **Class:** `AzureServiceBusInputExecutor` (InputExecutor) · **Source:** [azure_service_bus_input.py](../../contentflow-lib/contentflow/executors/azure_service_bus_input.py)
+
+Receives messages from an Azure Service Bus queue or topic subscription in peek-lock mode and turns each one into a `Content` item. In a vault, the source worker calls its crawl on every polling interval and queues one processing task per batch, so external systems start pipelines by sending messages.
+
+**When to use:** event-driven pipelines (an incident, a document notification or any business event is sent to a queue), and pipelines whose results go back to a queue through [`azure_service_bus_output`](output.md#azure-service-bus-output-azure_service_bus_output).
+
+**Reads:** nothing from incoming items (it is the first step of a vault pipeline).
+
+**Writes:** a new list of items, one per message:
+
+| Field | Value |
+|---|---|
+| `id.canonical_id` / `id.unique_id` | the message ID, or `sb-<sequence number>` when the message has none |
+| `id.source_name` / `id.source_type` | `<namespace>/<entity>` / `azure_service_bus`; with a blob reference (claim check), `<storage account>` / `azure_blob` plus `id.container` and `id.path`, so `azure_blob_content_retriever` can fetch the payload |
+| `data.<body_field>` | the body: parsed JSON when `parse_json_body` is `true` and the body is JSON, otherwise text |
+| `data.service_bus` | `message_id`, `sequence_number`, `correlation_id`, `subject`, `content_type`, `session_id`, `enqueued_time_utc`, `delivery_count`, `application_properties`, `entity`, `source`, `idempotency_key` (and `blob_reference` for claim checks) |
+
+**Settlement.** The source worker reports every batch to the executor after the hand-off: a message is completed only once its processing task is queued, and abandoned when the hand-off fails or the crawl ends without confirmation, so Service Bus redelivers it and moves it to the dead-letter queue after the entity's maximum delivery count. Messages that cannot be mapped (invalid body, missing or disallowed blob reference) are dead-lettered with reason `InvalidMessage`.
+
+**Content checks (optional).** `required_fields` lists dot paths in the JSON body that must exist and be non-empty; `json_schema` is a JSON schema the body must satisfy (its references must resolve inside the schema; remote documents are never fetched). A message that fails is dead-lettered with reason `ContentValidationFailed` (abandoned when `dead_letter_invalid_messages` is `false`) and never starts an execution. The dead-letter description lists failing locations only, never field values, at most 10 entries and 4,096 characters.
+
+**Each message is processed once per pipeline.** Every item gets an idempotency key: the message ID, or the values of `idempotency_key_fields` (dot paths in the JSON body, for example `event.id, event.last_modified`), which also catches the same event sent again with a new message ID. The source worker claims the key before it queues the task; a message whose key is completed, or claimed by a run still in progress, is completed as a duplicate, starts no execution, and is listed in the vault as a completed execution that skipped it. A completed run keeps its keys for `idempotency_retention_seconds`; a run that does not complete releases them so the event can be sent again. See [Idempotent intake](../10-worker-and-vaults.md#idempotent-intake-and-input-executor-hooks).
+
+**Common settings** ([semantics](../07-executor-reference.md#common-settings)): `enabled` (`true`), `condition`, `fail_pipeline_on_error` (`true`), `debug_mode` (`false`).
+
+| Setting | Type | Default | Required | Description |
+|---|---|---|---|---|
+| `fully_qualified_namespace` | string | — | no | Namespace name, host name or endpoint (for example 'contoso' or 'contoso.servicebus.windows.net'). Supports ${ENV_VAR}. Required unless the credential type is connection_string. |
+| `credential_type` | string | `"default_azure_credential"` | no | Credential used to connect. default_azure_credential uses the ContentFlow managed identity. Options: `default_azure_credential`, `connection_string`. |
+| `connection_string` | string | — | no | Service Bus connection string (credential type connection_string only). Prefer ${ENV_VAR}; managed identity is recommended. |
+| `transport_type` | string | `"amqp"` | no | AMQP over TCP (port 5671) or AMQP over WebSockets (port 443) Options: `amqp`, `amqp_over_websocket`. |
+| `queue_name` | string | — | no | Queue to receive from. Use either a queue or a topic with a subscription. Supports ${ENV_VAR}. |
+| `topic_name` | string | — | no | Topic to receive from (requires a subscription name) |
+| `subscription_name` | string | — | no | Topic subscription to receive from (requires a topic name) |
+| `batch_size` | integer | `1` | no | Messages per batch. Each batch becomes one processing task; the default of 1 isolates each message. Range: 1–100. |
+| `max_results` | integer | `100` | no | Maximum number of messages received per polling cycle (0 = unlimited) Minimum: 0. |
+| `max_wait_time_seconds` | integer | `5` | no | Seconds to wait for messages on each receive before the source is considered empty Range: 1–60. |
+| `polling_interval_seconds` | integer | `10` | no | Seconds between polling cycles Range: 1–86400. |
+| `parse_json_body` | boolean | `true` | no | Parse the message body as JSON when possible; otherwise keep it as text |
+| `require_json_body` | boolean | `false` | no | Dead-letter messages whose body is not valid JSON |
+| `body_field` | string | `"body"` | no | Content data field that holds the message body |
+| `blob_reference_field` | string | — | no | Dot path in the JSON body of a blob URL or an object with container and path (and optional account). Maps to the content identifier (source type azure_blob, source name = storage account) so a blob content retriever can fetch the payload. Requires the allowed storage account. Messages without a valid reference are dead-lettered. |
+| `allowed_blob_storage_account` | string | — | no | Storage account name that blob references must name (a reference to another account is dead-lettered). Required when a blob reference field is set; also used when the reference has no account. |
+| `dead_letter_invalid_messages` | boolean | `true` | no | Dead-letter messages that cannot be mapped or fail the content checks (otherwise they are abandoned and redelivered) |
+| `required_fields` | array | — | no | Dot paths into the JSON message body that must exist and be non-empty, as a list or comma-separated text (for example incident.id, severity). Null, blank text, an empty list and an empty object count as empty. A message that lacks one is dead-lettered with reason ContentValidationFailed (abandoned when invalid messages are not dead-lettered); the description names the paths only, never values. |
+| `json_schema` | object | — | no | JSON schema that the parsed JSON body must satisfy. Accepts an object, JSON text, or a ${ENV_VAR} reference holding JSON text. It is checked when the executor is created, and references must resolve inside the schema itself. A message that does not conform is dead-lettered with reason ContentValidationFailed; the description lists failing locations only, never values. |
+| `idempotency_key_fields` | array | — | no | Dot paths into the JSON message body whose values identify the event, as a list or comma-separated text (for example event.id, event.last_modified). Each key is processed once per pipeline: a later message with the same key is completed as a duplicate and starts no execution. Leave empty to use the message ID. A message that lacks one of the fields fails the content checks. |
+| `idempotency_lease_seconds` | integer | `3600` | no | How long a claimed key blocks other messages with the same key while its run is in progress. After the lease, a run that never finished (for example a stopped worker) no longer blocks them. Keep it longer than the queue wait plus the run time. Minimum: 1. |
+| `idempotency_retention_seconds` | integer | `604800` | no | How long a completed key is remembered, so that later messages with the same key are treated as duplicates. Default: 7 days. Minimum: 1. |
+
+**Azure prerequisites:** the workload identity needs **Azure Service Bus Data Receiver** on the namespace or entity. The optional connector deployment (`ENABLE_SERVICE_BUS=true`, see [Service Bus connector](../03-deployment-guide.md#service-bus-connector-optional)) creates the namespace, an input and an output queue and these roles, and sets `SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE`, `SERVICE_BUS_INPUT_QUEUE_NAME` and `SERVICE_BUS_OUTPUT_QUEUE_NAME` on the API and worker. For a claim check, the identity also needs read access to `allowed_blob_storage_account`.
+
+**Example — event intake with content checks and a business key**
+
+```yaml
+pipeline:
+  name: event-intake
+  executors:
+    - id: receive
+      type: azure_service_bus_input
+      settings:
+        fully_qualified_namespace: "${SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE}"
+        queue_name: "${SERVICE_BUS_INPUT_QUEUE_NAME}"
+        batch_size: 1
+        polling_interval_seconds: 10
+        require_json_body: true
+        body_field: event
+        required_fields: ["id", "title"]
+        idempotency_key_fields: ["id", "last_modified"]
+    - id: publish
+      type: azure_service_bus_output
+      settings:
+        fully_qualified_namespace: "${SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE}"
+        entity_name: "${SERVICE_BUS_OUTPUT_QUEUE_NAME}"
+        content_field: event
+  edges:
+    - {from: receive, to: publish}
+```
+
+**Notes and gotchas**
+
+- **API and library runs** call `process_input()`, which peeks at messages without settling them; use vaults for production intake.
+- **Duplicate detection on the queue** discards a producer retry with the same message ID within its window, before the worker sees it; the idempotency key also covers resends with new message IDs and longer periods.
+- **Lease.** Keep `idempotency_lease_seconds` longer than the queue wait plus the run time: after it, a run that never finished (for example a stopped worker) no longer blocks its keys.
+- **Claims container.** The claims are stored in the Cosmos DB container `content_idempotency`, which the deployment creates. Re-provision an existing deployment (`azd provision`) before running this version; without the container, batches are handed back to the queue.
+- A sample with both executors is in [`samples/45-service-bus-connector`](../../contentflow-lib/samples/45-service-bus-connector/README.md).

@@ -150,7 +150,7 @@ shows where a variable has an effect: `both`, `private`, or `private; basic + zo
 network settings that basic mode uses only when zone redundancy is enabled. For when and why to change them, see the
 [Deployment guide](03-deployment-guide.md).
 
-<!-- Generated from infra/bicep/main.parameters.json and infra/bicep/main.bicep: 65 variables -->
+<!-- Generated from infra/bicep/main.parameters.json and infra/bicep/main.bicep: 71 variables -->
 
 ### Deployment mode
 
@@ -270,6 +270,20 @@ network settings that basic mode uses only when zone redundancy is enabled. For 
 The API and worker images include Playwright's headless Chromium (about 300 MB) for the `web_scraper` executor. To
 build smaller images when you don't use web scraping, build with `--build-arg INSTALL_BROWSER=false` (for azd, add
 `buildArgs: ["INSTALL_BROWSER=false"]` under the service's `docker` section in `azure.yaml`).
+
+### Service Bus connector
+
+| azd variable | Bicep parameter | Terraform variable | Type | Default | Modes | Description |
+|---|---|---|---|---|---|---|
+| `ENABLE_SERVICE_BUS` | `enableServiceBus` | `enable_service_bus` | bool | `false` | both | Deploy a Service Bus namespace with input and output queues for the Service Bus connector |
+| `SERVICE_BUS_SKU` | `serviceBusSkuName` | `service_bus_sku` | string | *(empty)* | both | `Standard` or `Premium`; empty selects Standard in basic mode and Premium in private mode (private endpoints require Premium). Allowed: *(empty)*, `Standard`, `Premium`. |
+| `SERVICE_BUS_INPUT_QUEUE` | `serviceBusInputQueueName` | `service_bus_input_queue_name` | string | `contentflow-input` | both | Queue that input pipelines read from |
+| `SERVICE_BUS_OUTPUT_QUEUE` | `serviceBusOutputQueueName` | `service_bus_output_queue_name` | string | `contentflow-output` | both | Queue that output executors publish to |
+| `SERVICE_BUS_DUPLICATE_DETECTION` | `serviceBusRequiresDuplicateDetection` | `service_bus_duplicate_detection` | bool | `true` | both | Create the queues with duplicate detection; set it before the queues are created |
+| `SERVICE_BUS_DUPLICATE_DETECTION_WINDOW` | `serviceBusDuplicateDetectionWindow` | `service_bus_duplicate_detection_window` | string | `PT10M` | both | Duplicate detection window, an ISO 8601 duration from 20 seconds to 7 days |
+
+The outputs `SERVICE_BUS_ENABLED`, `SERVICE_BUS_NAMESPACE_NAME`, `SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE`,
+`SERVICE_BUS_INPUT_QUEUE_NAME` and `SERVICE_BUS_OUTPUT_QUEUE_NAME` are `false` or empty when the connector is disabled.
 
 ### Template parameters without an azd variable
 
@@ -453,6 +467,7 @@ Configuration when `AZURE_APP_CONFIG_ENDPOINT` is set.
 | `COSMOS_DB_CONTAINER_VAULT_EXECUTIONS` | string | `vault_executions` | – | | |
 | `COSMOS_DB_CONTAINER_VAULT_EXECUTION_LOCKS` | string | `vault_exec_locks` | – | | |
 | `COSMOS_DB_CONTAINER_CRAWL_CHECKPOINTS` | string | `vault_crawl_checkpoints` | – | | |
+| `COSMOS_DB_CONTAINER_IDEMPOTENCY` | string | `content_idempotency` | – | | Idempotency claims of input keys ([idempotent intake](10-worker-and-vaults.md#idempotent-intake-and-input-executor-hooks)) |
 | `BLOB_STORAGE_ACCOUNT_NAME` | string | – (required) | storage account | ✅ | Validated at startup |
 | `BLOB_STORAGE_CONTAINER_NAME` | string | `content` | `content` | ✅ | |
 | `API_ENABLED` | bool | `true` | `true` | ✅ | Start the health API |

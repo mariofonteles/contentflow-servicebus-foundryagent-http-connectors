@@ -17,6 +17,7 @@ afterwards (updates, scaling, teardown and cost). It is written for CSAs who dep
 - [Container Apps authentication](#container-apps-authentication)
 - [Microsoft Entra ID setup](#microsoft-entra-id-setup)
 - [AI model configuration](#ai-model-configuration)
+- [Service Bus connector (optional)](#service-bus-connector-optional)
 - [Deployment profiles](#deployment-profiles)
 - [Verify the deployment](#verify-the-deployment)
 - [Give users and workloads access](#give-users-and-workloads-access)
@@ -452,6 +453,52 @@ pipeline sets `deployment_name`; deployments of retired models fall back to the 
 `AZURE_OPENAI_RETIRED_DEPLOYMENTS`). If a model deployment already exists with a different SKU or capacity, set the
 variables to its current values before `azd provision`, otherwise it is updated. Changing a model adds a deployment;
 old deployments are not removed. Details: [Executor reference — AI analysis](executors/ai-analysis.md).
+
+## Service Bus connector (optional)
+
+Deploys an Azure Service Bus namespace so that external systems start pipelines with queue messages
+([`azure_service_bus_input`](executors/input.md#azure-service-bus-input-azure_service_bus_input)) and receive results
+as messages ([`azure_service_bus_output`](executors/output.md#azure-service-bus-output-azure_service_bus_output)). It is
+off by default; Bicep and Terraform deploy the same resources from the same variables.
+
+```bash
+azd env set ENABLE_SERVICE_BUS true
+azd up
+```
+
+| | Basic mode | Private mode |
+|---|---|---|
+| SKU | Standard (`SERVICE_BUS_SKU` empty) | Premium (private endpoints require Premium; `Standard` stops the deployment) |
+| Network | Public endpoint, Entra ID only | Public network access disabled; private endpoint in the private endpoint subnet, registered in `privatelink.servicebus.windows.net` (created with the other zones, or the existing zone when `EXISTING_PRIVATE_DNS_ZONES_RESOURCE_GROUP_ID` is set: the zone must exist there) |
+
+What is deployed:
+
+- a namespace `sb-<token>` with local (shared key) authentication disabled and TLS 1.2;
+- two queues, `contentflow-input` and `contentflow-output` (`SERVICE_BUS_INPUT_QUEUE`, `SERVICE_BUS_OUTPUT_QUEUE`),
+  with a 1-minute lock, 10 deliveries before dead-lettering and **duplicate detection** (10-minute window);
+- **Azure Service Bus Data Sender** and **Data Receiver** for the workload identity and for the deploying principal
+  (to send test messages);
+- `SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE`, `SERVICE_BUS_INPUT_QUEUE_NAME` and `SERVICE_BUS_OUTPUT_QUEUE_NAME` on the API
+  and worker, which pipelines reference as `${SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE}` and so on.
+
+Every deployment also creates the Cosmos DB container `content_idempotency`, where the worker records the idempotency
+keys of Service Bus messages so each message is processed once per pipeline
+([details](10-worker-and-vaults.md#idempotent-intake-and-input-executor-hooks)). Provision an existing environment
+(`azd provision`) before deploying this version of the worker.
+
+**Duplicate detection is set when the queues are created.** Service Bus does not allow turning it on or off on an
+existing queue: a change of `SERVICE_BUS_DUPLICATE_DETECTION` fails Bicep provisioning (Bad Request, sub code 40000) and
+makes Terraform replace the queues (and drop their messages). Decide before the first `azd up`; to change it later,
+drain the queues and use new queue names. Detection compares message IDs only, so producers should set the message ID
+to a business key; the worker's idempotency keys also cover resends with new IDs.
+
+**Producers and consumers** need network access to the namespace and **Azure Service Bus Data Sender** (producers) or
+**Data Receiver** (consumers). To test, send a JSON file with
+[`infra/scripts/send_service_bus_message.py`](../infra/scripts/send_service_bus_message.py) (Entra ID only;
+`--dry-run` prints the properties without sending).
+
+Turning it off later (`ENABLE_SERVICE_BUS=false`) removes the settings from the apps; Bicep leaves the namespace in
+place (remove it manually), while Terraform deletes it.
 
 ## Deployment profiles
 

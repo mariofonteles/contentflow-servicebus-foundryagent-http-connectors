@@ -9,6 +9,8 @@ This module implements the ContentProcessingWorker that:
 - Retries unexpected errors up to MAX_TASK_RETRIES times (counted with the queue dequeue count),
   then marks the vault execution failed and dead-letters the message
 - Reports execution status back to Cosmos DB
+- Completes the idempotency claims of the task's input keys when the run completes, and releases them when
+  it ends otherwise (failed, skipped, abandoned), so the same events can be sent again
 """
 
 import asyncio
@@ -32,6 +34,7 @@ from contentflow.models import Content
 from contentflow.pipeline import PipelineResult
 from contentflow.utils import get_azure_credential, make_safe_json, redact_text
 
+from app.idempotency import DEFAULT_RETENTION_SECONDS, IdempotencyStore
 from app.models import ContentProcessingTask, TaskType
 from app.pipeline_definition import (
     PipelineNotRunnableError,
@@ -190,6 +193,8 @@ class ContentProcessingWorker:
         self.credential: Optional[ChainedTokenCredential] = None
         self.queue_client: Optional[TaskQueueClient] = None
         self.cosmos_client: Optional[CosmosClient] = None
+        # Claim store for tasks that carry idempotency claims (created on first use)
+        self._idempotency: Optional[IdempotencyStore] = None
         
         logger.info(f"Initialized {self.name}")
     
@@ -399,6 +404,7 @@ class ContentProcessingWorker:
                 f"{self.name} vault execution {task.execution_id} no longer exists (vault deleted?); "
                 f"dropping message {message.id}"
             )
+            self._release_claims(task)
             self._delete(held)
             return
         
@@ -420,6 +426,7 @@ class ContentProcessingWorker:
                                    error=_truncate(error),
                                    completed_at=_now())
             self._dead_letter(held, error)
+            self._release_claims(task)
             return
         
         try:
@@ -443,6 +450,7 @@ class ContentProcessingWorker:
                                        last_error=error,
                                        completed_at=_now())
                 self._dead_letter(held, error)
+                self._release_claims(task)
             else:
                 delay = self._retry_delay(attempt)
                 self._update_execution(task.execution_id,
@@ -471,6 +479,7 @@ class ContentProcessingWorker:
                                    status_message="Pipeline not found. View the error for details.",
                                    error=f"Pipeline '{task.pipeline_id}' not found",
                                    completed_at=_now())
+            self._release_claims(task)
             return
         
         try:
@@ -493,6 +502,7 @@ class ContentProcessingWorker:
                                    error=e.message,
                                    skip_reason=e.reason,
                                    completed_at=_now())
+            self._release_claims(task)
             return
         
         if not task.content:
@@ -501,6 +511,7 @@ class ContentProcessingWorker:
                                    status_message="No input content. View the error for details.",
                                    error="No input content",
                                    completed_at=_now())
+            self._release_claims(task)
             return
         
         self._update_execution(task.execution_id,
@@ -520,6 +531,7 @@ class ContentProcessingWorker:
                                    status_message="Timed out. View the error for details.",
                                    error=str(e),
                                    completed_at=_now())
+            self._release_claims(task)
             return
         
         status = getattr(result.status, "value", result.status)
@@ -531,6 +543,7 @@ class ContentProcessingWorker:
                                                     f"revision {runnable.revision}",
                                      error=None,
                                      completed_at=_now())
+            self._complete_claims(task)
             logger.debug(f"{self.name} task {task.task_id} completed successfully")
         else:
             error = result.error or f"Pipeline execution ended with status '{status}'"
@@ -540,6 +553,7 @@ class ContentProcessingWorker:
                                      status_message="Pipeline failed. View the error for details.",
                                      error=_truncate(error),
                                      completed_at=_now())
+            self._release_claims(task)
     
     def _run_pipeline(self, definition: Dict[str, Any], document: Dict[str, Any], content: List[Content],
                       task: ContentProcessingTask, pipeline_resolver: PipelineResolver) -> PipelineResult:
@@ -591,6 +605,30 @@ class ContentProcessingWorker:
         if content is None:
             return 0
         return len(content) if isinstance(content, list) else 1
+    
+    # region idempotency claims
+    
+    def _idempotency_store(self) -> IdempotencyStore:
+        if self._idempotency is None:
+            name = self.settings.COSMOS_DB_CONTAINER_IDEMPOTENCY
+            self._idempotency = IdempotencyStore(self._container(name), name, self.identity)
+        return self._idempotency
+    
+    def _complete_claims(self, task: ContentProcessingTask):
+        """Remember the task's input keys as processed (no-op for inputs without keys)."""
+        if task.idempotency_record_ids:
+            self._idempotency_store().complete(
+                task.idempotency_record_ids,
+                task.execution_id,
+                task.idempotency_retention_seconds or DEFAULT_RETENTION_SECONDS,
+            )
+    
+    def _release_claims(self, task: ContentProcessingTask):
+        """Release the task's input keys after a run that did not complete, so the events can be sent again."""
+        if task.idempotency_record_ids:
+            self._idempotency_store().release(task.idempotency_record_ids, task.execution_id)
+    
+    # endregion
     
     # region Cosmos DB
     

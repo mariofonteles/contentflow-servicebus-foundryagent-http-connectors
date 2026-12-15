@@ -361,6 +361,12 @@ an `input`-category executor that is an `InputExecutor` subclass. Older document
 `crawl(checkpoint_timestamp, continuation_token)` returning `(items, next_token)`; that signature is not what the
 worker calls.
 
+Queue-based inputs can also implement three optional members, which do nothing by default:
+`acknowledge_batch(batch, succeeded, error)` and `end_crawl()` let the source worker settle the source only after a
+batch is handed off, and `idempotency_key(content)` lets it process each key once per pipeline. See
+[Idempotent intake and input executor hooks](10-worker-and-vaults.md#idempotent-intake-and-input-executor-hooks);
+`azure_service_bus_input` is a complete example.
+
 ---
 
 ## Building on the Azure OpenAI agent executor

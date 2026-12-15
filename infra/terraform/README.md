@@ -33,6 +33,7 @@ the same azd environment variables. Select it in [`azure.yaml`](../../azure.yaml
 | [`ai-foundry`](modules/ai-foundry/main.tf) | AI Foundry account, project, model deployments, role, private endpoint |
 | [`container-apps-environment`](modules/container-apps-environment/main.tf) | Container Apps environment, log routing, private DNS for an internal environment |
 | [`container-app`](modules/container-app/main.tf) | One container app (used for the API, worker and web) and its Container Apps authentication; an `azapi` resource whose body mirrors the Azure resource |
+| [`service-bus`](modules/service-bus/main.tf) | Optional Service Bus connector: namespace (Entra ID only), input and output queues, data roles |
 
 ## Run without azd
 

@@ -174,3 +174,24 @@ output "CAE_DEFAULT_DOMAIN" {
 output "RESOURCE_TOKEN" {
   value = local.resource_token
 }
+
+# Service Bus connector (false or empty strings when the connector is disabled)
+output "SERVICE_BUS_ENABLED" {
+  value = var.enable_service_bus
+}
+
+output "SERVICE_BUS_NAMESPACE_NAME" {
+  value = var.enable_service_bus ? module.service_bus[0].name : ""
+}
+
+output "SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE" {
+  value = var.enable_service_bus ? module.service_bus[0].fully_qualified_namespace : ""
+}
+
+output "SERVICE_BUS_INPUT_QUEUE_NAME" {
+  value = var.enable_service_bus ? module.service_bus[0].input_queue_name : ""
+}
+
+output "SERVICE_BUS_OUTPUT_QUEUE_NAME" {
+  value = var.enable_service_bus ? module.service_bus[0].output_queue_name : ""
+}

@@ -12,6 +12,8 @@ from .input_executor import InputExecutor
 from .azure_blob_input_discovery import AzureBlobInputDiscoveryExecutor
 from .azure_blob_content_retriever import AzureBlobContentRetrieverExecutor
 from .azure_blob_output_executor import AzureBlobOutputExecutor
+from .azure_service_bus_input import AzureServiceBusInputExecutor
+from .azure_service_bus_output_executor import AzureServiceBusOutputExecutor
 from .content_retriever import ContentRetrieverExecutor
 from .ai_search_index_output import AISearchIndexOutputExecutor
 from .azure_document_intelligence_extractor import AzureDocumentIntelligenceExtractorExecutor
@@ -69,6 +71,8 @@ __all__ = [
     "AzureBlobInputDiscoveryExecutor",
     "AzureBlobContentRetrieverExecutor",
     "AzureBlobOutputExecutor",
+    "AzureServiceBusInputExecutor",
+    "AzureServiceBusOutputExecutor",
     "ContentRetrieverExecutor",
     "AISearchIndexOutputExecutor",
     "AzureDocumentIntelligenceExtractorExecutor",

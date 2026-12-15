@@ -128,6 +128,8 @@ param cosmosDBContainerNames array = [
   {name: 'vault_exec_locks', partitionKey: '/id'}
   {name: 'vault_crawl_checkpoints', partitionKey: '/id'}
   {name: 'vault_executions', partitionKey: '/id'}
+  // Idempotency claims of input keys (Service Bus messages); every claim sets its own ttl
+  {name: 'content_idempotency', partitionKey: '/id'}
 ]
 
 @description('Name of the blob storage container for documents')
@@ -154,6 +156,26 @@ param workerImageName string = ''
 
 @description('Deployed web image')
 param webImageName string = ''
+
+// ========== SERVICE BUS CONNECTOR (OPTIONAL) ==========
+@description('Deploy an Azure Service Bus namespace with input and output queues for the Service Bus connector (azd: ENABLE_SERVICE_BUS). False keeps the deployment unchanged.')
+param enableServiceBus bool = false
+
+@description('Service Bus SKU. Empty selects Standard in basic mode and Premium in private mode (private endpoints require Premium).')
+@allowed(['', 'Standard', 'Premium'])
+param serviceBusSkuName string = ''
+
+@description('Name of the Service Bus queue that input pipelines read from')
+param serviceBusInputQueueName string = 'contentflow-input'
+
+@description('Name of the Service Bus queue that output executors publish to')
+param serviceBusOutputQueueName string = 'contentflow-output'
+
+@description('Create the Service Bus queues with duplicate detection (azd: SERVICE_BUS_DUPLICATE_DETECTION). Set it before the queues are created: changing it on existing queues, in either direction, fails provisioning (Bad Request, sub code 40000).')
+param serviceBusRequiresDuplicateDetection bool = true
+
+@description('Duplicate detection history window, an ISO 8601 duration from 20 seconds to 7 days (for example PT10M)')
+param serviceBusDuplicateDetectionWindow string = 'PT10M'
 
 // ========== AI MODEL PARAMETERS ==========
 // Chat model used by the AI executors. Override per deployment (e.g. `azd env set AI_MODEL_NAME ...`)
@@ -312,11 +334,18 @@ var workerContainerAppName = 'worker-${resourceToken}'
 var webContainerAppName = 'web-${resourceToken}'
 var webIdentityName = 'id-web-${resourceToken}'
 var keyVaultName = 'kv-${resourceToken}'
+var serviceBusNamespaceName = 'sb-${resourceToken}'
 var vnetName = 'vnet-${resourceToken}'
 var hubVnetName = 'vnet-hub-${resourceToken}'
 var jumpboxVmName = 'vm-jump-${take(resourceToken, 6)}'
 
 var isFullProfile = deploymentProfile == 'full'
+
+// Service Bus SKU: Premium in private mode (private endpoints are not available on Standard)
+var serviceBusEffectiveSkuName = serviceBusSkuName == 'Premium' ? 'Premium' : (serviceBusSkuName == 'Standard' ? 'Standard' : (isPrivate ? 'Premium' : 'Standard'))
+var serviceBusValidatedSkuName = enableServiceBus && isPrivate && serviceBusEffectiveSkuName != 'Premium'
+  ? fail('SERVICE_BUS_SKU must be Premium (or empty) in private mode: private endpoints require Premium.')
+  : serviceBusEffectiveSkuName
 var executionArtifactsPrefix = 'executions'
 var deployerPrincipalType = empty(deployer().?userPrincipalName ?? '') ? 'ServicePrincipal' : 'User'
 
@@ -498,7 +527,7 @@ module workloadToHubPeering 'modules/network/vnet-peering.bicep' = if (isPrivate
 }
 
 // Private DNS: zones created here and linked to the workload and hub networks, or existing (landing zone) zones reused
-var privateDnsZoneNames = {
+var privateDnsZoneNames = union({
   blob: 'privatelink.blob.${environment().suffixes.storage}'
   queue: 'privatelink.queue.${environment().suffixes.storage}'
   cosmos: 'privatelink.documents.azure.com'
@@ -508,7 +537,7 @@ var privateDnsZoneNames = {
   cognitiveServices: 'privatelink.cognitiveservices.azure.com'
   openAi: 'privatelink.openai.azure.com'
   aiServices: 'privatelink.services.ai.azure.com'
-}
+}, enableServiceBus ? { serviceBus: 'privatelink.servicebus.windows.net' } : {})
 var reusePrivateDnsZones = isPrivate && !empty(existingPrivateDnsZonesResourceGroupId)
 var privateDnsZonesResourceGroupId = reusePrivateDnsZones ? existingPrivateDnsZonesResourceGroupId : resourceGroup().id
 var privateDnsZonesRgParts = split(privateDnsZonesResourceGroupId, '/')
@@ -597,7 +626,7 @@ module cosmos 'modules/cosmos.bicep' = {
     // TTL (defaultTtl -1) so stale locks expire by their own ttl field
     cosmosDBContainerNames: [for container in cosmosDBContainerNames: union(container,
       contains(['pipeline_executions', 'vault_executions'], container.name) && executionRetentionDays > 0 ? { defaultTtl: executionRetentionDays * 86400 } : {},
-      container.name == 'vault_exec_locks' ? { defaultTtl: -1 } : {})]
+      contains(['vault_exec_locks', 'content_idempotency'], container.name) ? { defaultTtl: -1 } : {})]
     cosmosDBDataContributorPrincipalIds: !empty(principalId) ? [userAssignedIdentity.outputs.principalId, principalId] : [userAssignedIdentity.outputs.principalId]
     zoneRedundant: empty(cosmosZoneRedundant) ? enableZoneRedundancy : cosmosZoneRedundant == 'true'
     publicNetworkAccess: publicNetworkAccess
@@ -617,6 +646,33 @@ module appConfigStore 'modules/app-config-store.bicep' = {
     tags: tags
   }
 }
+
+// ========== SERVICE BUS (OPTIONAL) ==========
+// Entra ID only; private mode disables public network access and adds a private endpoint (below)
+module serviceBus 'modules/service-bus.bicep' = if (enableServiceBus) {
+  name: 'serviceBus-${resourceToken}'
+  params: {
+    serviceBusNamespaceName: serviceBusNamespaceName
+    location: location
+    skuName: serviceBusValidatedSkuName
+    zoneRedundant: enableZoneRedundancy
+    inputQueueName: serviceBusInputQueueName
+    outputQueueName: serviceBusOutputQueueName
+    requiresDuplicateDetection: serviceBusRequiresDuplicateDetection
+    duplicateDetectionHistoryTimeWindow: serviceBusDuplicateDetectionWindow
+    dataRolePrincipalIds: [userAssignedIdentity.outputs.principalId]
+    deployerPrincipalId: principalId
+    publicNetworkAccess: publicNetworkAccess
+    tags: tags
+  }
+}
+
+// Read by pipelines through ${ENV_VAR} settings; empty when the connector is disabled
+var serviceBusEnvironmentVariables = enableServiceBus ? [
+  { name: 'SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE', value: serviceBus!.outputs.fullyQualifiedNamespace }
+  { name: 'SERVICE_BUS_INPUT_QUEUE_NAME', value: serviceBusInputQueueName }
+  { name: 'SERVICE_BUS_OUTPUT_QUEUE_NAME', value: serviceBusOutputQueueName }
+] : []
 
 // ========== WORKLOAD SETTINGS ==========
 // Passed to the containers as environment variables in both modes. Basic mode also writes them to App Configuration
@@ -833,10 +889,18 @@ var privateEndpointDefinitions = isPrivate ? [
     zone: 'containerRegistry'
   }
 ] : []
+var serviceBusPrivateEndpointDefinitions = isPrivate && enableServiceBus ? [
+  {
+    name: 'pe-${serviceBusNamespaceName}'
+    resourceId: resourceId('Microsoft.ServiceBus/namespaces', serviceBusNamespaceName)
+    groupId: 'namespace'
+    zone: 'serviceBus'
+  }
+] : []
 
 @batchSize(1)
 module privateEndpoints 'modules/private-endpoint.bicep' = [
-  for endpoint in privateEndpointDefinitions: {
+  for endpoint in concat(privateEndpointDefinitions, serviceBusPrivateEndpointDefinitions): {
     name: '${endpoint.name}-${resourceToken}'
     params: {
       name: endpoint.name
@@ -853,6 +917,7 @@ module privateEndpoints 'modules/private-endpoint.bicep' = [
       appConfigStore
       keyVault
       containerRegistry
+      serviceBus
       privateDnsZones
       existingPrivateDnsZoneLinks
     ]
@@ -1050,7 +1115,7 @@ module apiContainerApp 'modules/container-app.bicep' = {
         name: 'AZURE_CLIENT_ID'
         value: userAssignedIdentity.outputs.clientId
       }
-    ], aiModelEnvironmentVariables, apiSecurityEnvironmentVariables, apiSettingsEnvironmentVariables)
+    ], aiModelEnvironmentVariables, apiSecurityEnvironmentVariables, apiSettingsEnvironmentVariables, serviceBusEnvironmentVariables)
     tags: union(tags, { 'azd-service-name': 'api' })
   }
   dependsOn: [
@@ -1104,7 +1169,7 @@ module workerContainerApp 'modules/container-app.bicep' = if (isFullProfile) {
         name: 'AZURE_CLIENT_ID'
         value: userAssignedIdentity.outputs.clientId
       }
-    ], aiModelEnvironmentVariables, workerSettingsEnvironmentVariables, workerGovernanceEnvironmentVariables)
+    ], aiModelEnvironmentVariables, workerSettingsEnvironmentVariables, workerGovernanceEnvironmentVariables, serviceBusEnvironmentVariables)
     tags: union(tags, { 'azd-service-name': 'worker' })
   }
   dependsOn: [
@@ -1214,3 +1279,10 @@ output CAE_STATIC_IP string = containerAppsEnvironment.outputs.staticIp
 output CAE_DEFAULT_DOMAIN string = containerAppsEnvironment.outputs.defaultDomain
 // - RESOURCE_TOKEN: unique suffix used in all resource names
 output RESOURCE_TOKEN string = resourceToken
+
+// Service Bus connector outputs (false or empty strings when the connector is disabled)
+output SERVICE_BUS_ENABLED bool = enableServiceBus
+output SERVICE_BUS_NAMESPACE_NAME string = enableServiceBus ? serviceBus!.outputs.name : ''
+output SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE string = enableServiceBus ? serviceBus!.outputs.fullyQualifiedNamespace : ''
+output SERVICE_BUS_INPUT_QUEUE_NAME string = enableServiceBus ? serviceBusInputQueueName : ''
+output SERVICE_BUS_OUTPUT_QUEUE_NAME string = enableServiceBus ? serviceBusOutputQueueName : ''

@@ -39,6 +39,8 @@ versioned and approved, and run **on demand** through a durable REST API or **co
 - **Workflow patterns** — sequential and parallel steps, fan-in, per-item conditions, loops, document sets
 - **Durable execution** — `202 Accepted` API with idempotency, lease-based recovery and immutable result artifacts
 - **Continuous processing** — vaults watch a source and process new content through a queue-based worker
+- **Event-driven pipelines** — optional Azure Service Bus connector: queue messages start pipelines and results are
+  published back, with each message processed once per pipeline
 - **Enterprise ready** — Microsoft Entra ID on every call with app roles, Container Apps authentication, revisions
   with approval and separation of duties, Key Vault secret references, private networking with Azure Landing Zones,
   zone redundancy, audit events and alerts

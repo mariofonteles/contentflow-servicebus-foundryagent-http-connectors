@@ -81,6 +81,12 @@ locals {
     # In-flight work may finish on scale-in before being released; keep below the termination grace period (120)
     SHUTDOWN_GRACE_SECONDS = "90"
   }
+  # Read by pipelines through ${ENV_VAR} settings; none when the Service Bus connector is disabled
+  service_bus_settings = var.enable_service_bus ? {
+    SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE = module.service_bus[0].fully_qualified_namespace
+    SERVICE_BUS_INPUT_QUEUE_NAME          = module.service_bus[0].input_queue_name
+    SERVICE_BUS_OUTPUT_QUEUE_NAME         = module.service_bus[0].output_queue_name
+  } : {}
   app_config_key_values = merge(
     { for key, value in local.common_settings : "contentflow.common.${key}" => value },
     { for key, value in local.api_settings : "contentflow.api.${key}" => value },
@@ -184,7 +190,7 @@ module "api" {
   memory                           = "4Gi"
   min_replicas                     = local.min_replicas
   max_replicas                     = max(local.min_replicas, 2)
-  env                              = merge(local.platform_settings, local.api_security_settings, local.common_settings, local.api_settings)
+  env                              = merge(local.platform_settings, local.api_security_settings, local.common_settings, local.api_settings, local.service_bus_settings)
 
   depends_on = [module.container_registry, module.container_apps_environment, azurerm_private_endpoint.this]
 }
@@ -215,7 +221,7 @@ module "worker" {
     queue_name   = var.worker_queue_name
     queue_length = var.worker_queue_length_per_replica
   }
-  env = merge(local.platform_settings, local.common_settings, local.worker_settings, {
+  env = merge(local.platform_settings, local.common_settings, local.worker_settings, local.service_bus_settings, {
     # Governance settings are environment-only
     PIPELINE_APPROVAL_REQUIRED = tostring(var.pipeline_approval_required)
   })
