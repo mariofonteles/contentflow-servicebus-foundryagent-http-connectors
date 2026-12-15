@@ -12,6 +12,7 @@ Back to the [executor reference](../07-executor-reference.md) · Related: [Outpu
 - [Field Selector (`field_selector`)](#field-selector-field_selector)
 - [GPT-RAG Search Index Document Generator (`gptrag_search_index_document_generator`)](#gpt-rag-search-index-document-generator-gptrag_search_index_document_generator)
 - [Cosmos DB Lookup (`cosmos_db_lookup`)](#cosmos-db-lookup-cosmos_db_lookup)
+- [HTTP Request (`http_request`)](#http-request-http_request)
 
 The [Fan-In Aggregator](control-flow-and-pipelines.md#fan-in-aggregator-fan_in_aggregator) is also in the catalog's `transform` category; it is documented with the control-flow executors.
 
@@ -472,3 +473,82 @@ pipeline:
 - The catalog default `credential_type` is `key`; prefer managed identity.
 - In `point_read` mode `field_mappings` must contain `id` and `partition_key`; a missing value returns `null` without querying.
 - Parameters are passed as Cosmos DB query parameters (no string concatenation), so values from documents cannot inject SQL.
+
+## HTTP Request (`http_request`)
+
+**Type:** `http_request` · **Catalog category:** `transform` · **Class:** `HttpRequestExecutor` (ParallelExecutor) · **Source:** [http_request_executor.py](../../contentflow-lib/contentflow/executors/http_request_executor.py)
+
+Calls one configured HTTP endpoint for each item, with a Microsoft Entra token of the workload identity, and stores the
+response in the item. Typical targets are Microsoft Graph, Log Analytics, Azure Resource Manager and Logic Apps with
+an Entra-protected Request trigger. The same executor is also listed as [`http_output`](output.md#http-output-http_output).
+
+**When to use:** enriching items with data from a REST API (evidence lookups), calling a Logic App or another service
+as a pipeline step, or starting a long-running operation and waiting for its result.
+
+**Reads:** the fields named in `body_mapping` and `query_mapping` (dot paths into `data`).
+
+**Writes:** `data.<output_field>` (default `http_response`), a result record: `status` (`succeeded` or `failed`),
+`http_status`, `body` (JSON, or text), `error` (a short fixed message) and `elapsed_ms`. `response_path` stores only a
+part of a JSON response as `body`.
+
+**Behaviour.**
+
+- The address always comes from the settings, never from item content. Addresses and secret header values are given
+  as a whole `${ENV_VAR}` (or `${keyvault:<name>}`); a placeholder inside a longer string is rejected.
+- `auth_type: managed_identity` (default) sends a token for `token_scope`; `none` sends no authorization.
+- Connection errors, timeouts, `429` and `5xx` are retried with back-off, honouring `Retry-After`.
+- `202` with a `Location` header is followed (polled) until the operation completes, only on the endpoint's host and
+  `allowed_hosts`.
+- Each item has a time budget (`timeout_secs` minus 5 seconds). Errors, logs and results contain no addresses, tokens
+  or bodies of failed calls.
+- `continue_on_error: true` (default) writes a failed result and goes on; `false` raises for the item.
+
+**Common settings** ([semantics](../07-executor-reference.md#common-settings)): `enabled` (`true`), `condition` (`""`), `fail_pipeline_on_error` (`false`), `debug_mode` (`false`), `max_concurrent` (`5`), `timeout_secs` (`720`), `continue_on_error` (`true`).
+
+| Setting | Type | Default | Required | Description |
+|---|---|---|---|---|
+| `url` | string | `""` | **yes** | Endpoint address. Use a whole ${ENV_VAR} value (for example ${WORKFLOW_URL}) so the address is not stored in the pipeline. Must be https (http only for localhost, 127.0.0.1, or ::1) and must not contain credentials. With Microsoft Entra authentication, give a Logic App Request trigger address without its shared access signature parameters (sp, sv, sig): Logic Apps reject calls that combine both schemes |
+| `method` | string | `"POST"` | no | HTTP method. Retried requests are sent again: for POST, put an idempotency key in the body (a unique field of the item through 'Body Mapping', which reads content.data) or set 'Max Retries' to 0 when the endpoint is not idempotent Options: `POST`, `GET`, `PUT`, `PATCH`, `DELETE`. |
+| `headers` | object | — | no | Static request headers (name to value). Give secret values as a whole ${ENV_VAR}; they are never logged. An Authorization header is not allowed with managed_identity |
+| `auth_type` | string | `"managed_identity"` | no | 'managed_identity' sends a Microsoft Entra bearer token of the ContentFlow identity (default Azure credential); 'none' sends no authorization Options: `managed_identity`, `none`. |
+| `token_scope` | string | `""` | no | Entra scope for the token; required for managed_identity and must end with /.default, for example https://management.azure.com/.default or an application ID URI followed by /.default |
+| `body_mapping` | object | — | no | JSON body keys mapped to dotted paths in content.data, for example {"subject": "document.title"}. Missing fields (and fields whose value is null) are omitted unless 'Include Missing As Null' is enabled |
+| `body_static` | object | — | no | Fixed values merged into the JSON body; string values may be a whole ${ENV_VAR}. A key must not also appear in 'Body Mapping' |
+| `include_missing_as_null` | boolean | `false` | no | Send mapped body keys whose field is missing as null instead of omitting them |
+| `query_mapping` | object | — | no | Query parameters mapped to dotted paths in content.data. Values are URL-encoded and added to the parameters already in the address; missing fields are omitted |
+| `timeout_seconds` | integer | `30` | no | Timeout of one HTTP request Minimum: 1. |
+| `async_polling` | boolean | `true` | no | When the endpoint answers 202 with a Location header, poll that address with GET (same authentication, except that a Location carrying a 'sig' query parameter is polled without authorization) until a final answer or the polling limit |
+| `poll_interval_seconds` | integer | `5` | no | Wait between polls when the endpoint sends no valid Retry-After Minimum: 1. |
+| `polling_timeout_seconds` | integer | `300` | no | Longest time spent polling one item; polling then ends with a failed result Minimum: 1. |
+| `allowed_hosts` | array | — | no | Extra bare host names (no scheme, port, or path) that status addresses may point to, comma-separated. The host of 'URL' is always allowed; a Location on any other host is never called. Redirects are never followed |
+| `max_retries` | integer | `3` | no | Retries for connection errors, timeouts, 429, and 5xx answers (other answers are final). Retries re-send the request, so use an idempotency key for non-idempotent endpoints Range: 0–10. |
+| `retry_backoff_seconds` | number | `1` | no | Wait before the first retry; a valid Retry-After replaces it. Every wait is at least 1 second and at most 60 seconds Minimum: 1. |
+| `retry_backoff_factor` | number | `2` | no | Multiplier applied to the backoff for each further retry Minimum: 1. |
+| `output_field` | string | `"http_response"` | no | Field in content.data that receives {status, http_status, body, error, elapsed_ms} |
+| `response_path` | string | `""` | no | Dotted path of the value to store as the result body from a JSON response; a missing path gives a failed result. Empty stores the whole response |
+
+**Azure prerequisites:** the workload identity needs the target's permission: for example Microsoft Graph application
+permissions (granted by an administrator), **Log Analytics Reader** on a workspace, or an authorization policy on a
+Logic App trigger that accepts the identity.
+
+**Example — a Log Analytics query built in an earlier step**
+
+```yaml
+    - id: lookup
+      type: http_request
+      settings:
+        method: POST
+        url: "${LOG_ANALYTICS_QUERY_URL}"          # https://api.loganalytics.azure.com/v1/workspaces/<id>/query
+        token_scope: "https://api.loganalytics.io/.default"
+        body_mapping:
+          query: query                              # built by a template_renderer step
+        body_static:
+          timespan: "P7D"
+        output_field: sign_ins
+```
+
+**Notes and gotchas**
+
+- One fixed address per step: per-item paths need a value built into the query or body instead.
+- Build query text (KQL, OData filters) in a [`template_renderer`](#template-renderer-template_renderer) step, escaping
+  item values for the target language.

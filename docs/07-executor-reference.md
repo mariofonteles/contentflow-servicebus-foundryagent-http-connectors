@@ -167,6 +167,7 @@ There is no generic retry. Retries are implemented by specific executors:
 | `azure_content_understanding_extractor` | `content_understanding_max_retries`, `content_understanding_retry_backoff_factor` (network errors and timeouts) |
 | `azure_openai_embeddings` | `max_retries`, `retry_backoff_seconds`, `retry_backoff_factor` on HTTP 429, 5xx and connection errors; a `Retry-After` header wins; each delay is capped at 60 s |
 | `ai_search_index_output` | `max_retries`, `retry_delay` per batch |
+| `http_output` | HTTP Output | `output` | `http_request` as a delivery step whose defaults fail the run when the call fails. | [output](executors/output.md#http-output-http_output) |
 
 Run-level durability (API replicas re-claiming executions, worker task retries) is described in [Worker and vaults](10-worker-and-vaults.md) and [Operations](11-operations.md).
 
@@ -252,6 +253,7 @@ All 37 executors in [`executor_catalog.yaml`](../contentflow-lib/executor_catalo
 | `field_selector` | Field Selector | `transform` | Keeps or removes fields by name or wildcard to shape payloads and drop sensitive data. | [transformation](executors/transformation.md#field-selector-field_selector) |
 | `gptrag_search_index_document_generator` | GPT-RAG Search Index Document Generator | `transform` | Builds Azure AI Search documents that follow the GPT-RAG index schema. | [transformation](executors/transformation.md#gpt-rag-search-index-document-generator-gptrag_search_index_document_generator) |
 | `cosmos_db_lookup` | Cosmos DB Lookup | `transform` | Enriches items with point reads or parameterised queries against Azure Cosmos DB for NoSQL. | [transformation](executors/transformation.md#cosmos-db-lookup-cosmos_db_lookup) |
+| `http_request` | HTTP Request | `transform` | Calls one configured endpoint per item with an Entra token of the workload identity, follows 202 operations and stores the result record. | [transformation](executors/transformation.md#http-request-http_request) |
 | `azure_blob_output` | Azure Blob Output | `output` | Writes each item (or one field) as JSON to Azure Blob Storage with path templates. | [output](executors/output.md#azure-blob-output-azure_blob_output) |
 | `azure_service_bus_output` | Azure Service Bus Output | `output` | Publishes one message per item to a queue or topic (JSON or CloudEvents) with a deterministic message ID. | [output](executors/output.md#azure-service-bus-output-azure_service_bus_output) |
 | `ai_search_index_output` | AI Search Index Output | `output` | Pushes documents or per-chunk documents into an Azure AI Search index. | [output](executors/output.md#ai-search-index-output-ai_search_index_output) |

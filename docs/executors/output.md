@@ -7,6 +7,7 @@ Back to the [executor reference](../07-executor-reference.md) · Related: [Trans
 **Contents**
 
 - [Azure Blob Output (`azure_blob_output`)](#azure-blob-output-azure_blob_output)
+- [HTTP Output (`http_output`)](#http-output-http_output)
 - [AI Search Index Output (`ai_search_index_output`)](#ai-search-index-output-ai_search_index_output)
 - [Azure Service Bus Output (`azure_service_bus_output`)](#azure-service-bus-output-azure_service_bus_output)
 - [Output design checklist](#output-design-checklist)
@@ -136,6 +137,39 @@ pipeline:
 - With `overwrite_existing: false`, an existing blob makes that item fail.
 - `compression: zip` stores a single entry named `content.json`.
 - Blob output is not the API's execution result store: the API keeps its own execution records and results (see [API reference](../09-api-reference.md)).
+
+## HTTP Output (`http_output`)
+
+**Type:** `http_output` · **Catalog category:** `output` · **Class:** `HttpRequestExecutor` (ParallelExecutor) · **Source:** [http_request_executor.py](../../contentflow-lib/contentflow/executors/http_request_executor.py)
+
+The [`http_request`](transformation.md#http-request-http_request) executor listed as an output step, to deliver results
+to an endpoint (for example a Logic App that sends a notification). Its defaults fail the run when the call fails
+(`continue_on_error: false`, `fail_pipeline_on_error: true`), so a lost delivery is never reported as a success.
+Behaviour, result record and prerequisites are those of `http_request`.
+
+**Common settings** ([semantics](../07-executor-reference.md#common-settings)): `enabled` (`true`), `condition` (`""`), `fail_pipeline_on_error` (`true`), `debug_mode` (`false`), `max_concurrent` (`5`), `timeout_secs` (`720`), `continue_on_error` (`false`).
+
+| Setting | Type | Default | Required | Description |
+|---|---|---|---|---|
+| `url` | string | `""` | **yes** | Endpoint address. Use a whole ${ENV_VAR} value (for example ${WORKFLOW_URL}) so the address is not stored in the pipeline. Must be https (http only for localhost, 127.0.0.1, or ::1) and must not contain credentials. With Microsoft Entra authentication, give a Logic App Request trigger address without its shared access signature parameters (sp, sv, sig): Logic Apps reject calls that combine both schemes |
+| `method` | string | `"POST"` | no | HTTP method. Retried requests are sent again: for POST, put an idempotency key in the body (a unique field of the item through 'Body Mapping', which reads content.data) or set 'Max Retries' to 0 when the endpoint is not idempotent Options: `POST`, `GET`, `PUT`, `PATCH`, `DELETE`. |
+| `headers` | object | — | no | Static request headers (name to value). Give secret values as a whole ${ENV_VAR}; they are never logged. An Authorization header is not allowed with managed_identity |
+| `auth_type` | string | `"managed_identity"` | no | 'managed_identity' sends a Microsoft Entra bearer token of the ContentFlow identity (default Azure credential); 'none' sends no authorization Options: `managed_identity`, `none`. |
+| `token_scope` | string | `""` | no | Entra scope for the token; required for managed_identity and must end with /.default, for example https://management.azure.com/.default or an application ID URI followed by /.default |
+| `body_mapping` | object | — | no | JSON body keys mapped to dotted paths in content.data, for example {"subject": "document.title"}. Missing fields (and fields whose value is null) are omitted unless 'Include Missing As Null' is enabled |
+| `body_static` | object | — | no | Fixed values merged into the JSON body; string values may be a whole ${ENV_VAR}. A key must not also appear in 'Body Mapping' |
+| `include_missing_as_null` | boolean | `false` | no | Send mapped body keys whose field is missing as null instead of omitting them |
+| `query_mapping` | object | — | no | Query parameters mapped to dotted paths in content.data. Values are URL-encoded and added to the parameters already in the address; missing fields are omitted |
+| `timeout_seconds` | integer | `30` | no | Timeout of one HTTP request Minimum: 1. |
+| `async_polling` | boolean | `true` | no | When the endpoint answers 202 with a Location header, poll that address with GET (same authentication, except that a Location carrying a 'sig' query parameter is polled without authorization) until a final answer or the polling limit |
+| `poll_interval_seconds` | integer | `5` | no | Wait between polls when the endpoint sends no valid Retry-After Minimum: 1. |
+| `polling_timeout_seconds` | integer | `300` | no | Longest time spent polling one item; polling then ends with a failed result Minimum: 1. |
+| `allowed_hosts` | array | — | no | Extra bare host names (no scheme, port, or path) that status addresses may point to, comma-separated. The host of 'URL' is always allowed; a Location on any other host is never called. Redirects are never followed |
+| `max_retries` | integer | `3` | no | Retries for connection errors, timeouts, 429, and 5xx answers (other answers are final). Retries re-send the request, so use an idempotency key for non-idempotent endpoints Range: 0–10. |
+| `retry_backoff_seconds` | number | `1` | no | Wait before the first retry; a valid Retry-After replaces it. Every wait is at least 1 second and at most 60 seconds Minimum: 1. |
+| `retry_backoff_factor` | number | `2` | no | Multiplier applied to the backoff for each further retry Minimum: 1. |
+| `output_field` | string | `"http_response"` | no | Field in content.data that receives {status, http_status, body, error, elapsed_ms} |
+| `response_path` | string | `""` | no | Dotted path of the value to store as the result body from a JSON response; a missing path gives a failed result. Empty stores the whole response |
 
 ## AI Search Index Output (`ai_search_index_output`)
 
